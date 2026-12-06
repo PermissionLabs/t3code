@@ -215,6 +215,12 @@ overrides:
   # zod 3 has a high advisory (GHSA-mrhx-c7xc-m3w5) fixed only in 4.6.6. @vercel/config only
   # builds a z.object of z.string().regex() and calls parse, which zod 4 keeps unchanged.
   "@vercel/config>zod": 4.6.7
+  # cross-spawn 7.0.6 has CVE-2026-137197 (GHSA-w3gc-668g-rf8f) and CVE-2026-137198
+  # (GHSA-m6qr-m48x-3xhh), fixed in 7.1.1 on the same major line.
+  "cross-spawn@<7.1.1": ^7.1.1
+  # tar 7.5.22 has CVE-2026-140229/140230/140231, fixed only in 8.0.0. Only app-builder-lib
+  # and node-gyp (build-time packaging and native builds) pull it in, both asking for ^7.5.7.
+  "tar@<8.0.0": ^8.0.0
 
 packageExtensions:
   "@clerk/expo@*":
