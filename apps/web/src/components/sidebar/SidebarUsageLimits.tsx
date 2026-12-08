@@ -85,13 +85,13 @@ export function SidebarUsageLimits() {
 
   return (
     <section
-      aria-label={gt("Subscription limits")}
+      aria-label={gt`Subscription limits`}
       className="relative min-w-0 border-t border-sidebar-border pt-2"
     >
       <div
         role="separator"
         aria-orientation="horizontal"
-        aria-label={gt("Resize subscription limits")}
+        aria-label={gt`Resize subscription limits`}
         aria-valuenow={maxHeight}
         aria-valuemin={minHeight}
         aria-valuemax={maxHeightLimit}
@@ -131,9 +131,7 @@ export function SidebarUsageLimits() {
               variant="ghost"
               size="sm-multiline"
               className="w-full"
-              aria-label={gt("{provider} subscription limits. Open usage details.", {
-                provider: label,
-              })}
+              aria-label={gt`${{ provider: label }} subscription limits. Open usage details.`}
               onClick={openLimits}
             >
               <span className="flex w-full min-w-0 flex-col gap-1 py-1">
@@ -157,7 +155,7 @@ export function SidebarUsageLimits() {
                     >
                       <span className="truncate text-muted-foreground">{window.label}</span>
                       <span className="ms-auto shrink-0">
-                        {gt("{percent}% left", { percent: window.remainingPercent })}
+                        {gt`${{ percent: window.remainingPercent }}% left`}
                       </span>
                       {resetsIn ? (
                         <span className="shrink-0 text-muted-foreground">↻ {resetsIn}</span>
@@ -172,10 +170,10 @@ export function SidebarUsageLimits() {
         {pools.length === 0 || notices.length > 0 || refreshFailed ? (
           <Button variant="ghost-muted" size="xs" className="w-full" onClick={openLimits}>
             {notices.length > 0 || refreshFailed
-              ? gt("Some limits unavailable · Details")
+              ? gt`Some limits unavailable · Details`
               : connected.size === 0
-                ? gt("Connect to see limits")
-                : gt("No limits reported · Details")}
+                ? gt`Connect to see limits`
+                : gt`No limits reported · Details`}
           </Button>
         ) : null}
       </div>

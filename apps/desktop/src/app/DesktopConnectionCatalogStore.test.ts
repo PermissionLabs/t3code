@@ -33,22 +33,25 @@ const encodeLegacySavedEnvironments = Schema.encodeEffect(
     Schema.Struct({ version: Schema.Literal(1), records: Schema.Array(Schema.Unknown) }),
   ),
 );
-function layerSafeStorageFor(available: boolean, failDecrypt: Ref.Ref<boolean> | null = null) {
+// `key` models Electron's os_crypt key: replacing it orphans everything encrypted before.
+function layerSafeStorageFor(available: boolean, key: Ref.Ref<string> | null = null) {
+  const prefix = Effect.gen(function* () {
+    return key === null ? "encrypted:" : `encrypted:${yield* Ref.get(key)}:`;
+  });
   return Layer.succeed(ElectronSafeStorage.ElectronSafeStorage, {
     isEncryptionAvailable: Effect.succeed(available),
-    encryptString: (value) => Effect.succeed(textEncoder.encode(`encrypted:${value}`)),
+    encryptString: (value) =>
+      prefix.pipe(Effect.map((current) => textEncoder.encode(`${current}${value}`))),
     decryptString: (value) => {
       return Effect.gen(function* () {
         const decoded = textDecoder.decode(value);
-        if (
-          !decoded.startsWith("encrypted:") ||
-          (failDecrypt !== null && (yield* Ref.get(failDecrypt)))
-        ) {
+        const current = yield* prefix;
+        if (!decoded.startsWith(current)) {
           return yield* new ElectronSafeStorage.ElectronSafeStorageDecryptError({
             cause: new Error("invalid encrypted catalog"),
           });
         }
-        return decoded.slice("encrypted:".length);
+        return decoded.slice(current.length);
       });
     },
     selectedStorageBackend: Effect.succeedNone,
@@ -98,7 +101,7 @@ function layerLegacySafeStorageFor(enabled: boolean, keychain: Ref.Ref<number> |
 function layerFor(
   baseDir: string,
   encryptionAvailable = true,
-  failDecrypt: Ref.Ref<boolean> | null = null,
+  key: Ref.Ref<string> | null = null,
   fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
   legacyLayer: Layer.Layer<DesktopLegacySafeStorage.DesktopLegacySafeStorage> = DesktopLegacySafeStorage.layerDisabled,
 ) {
@@ -117,7 +120,7 @@ function layerFor(
       Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_HOME: baseDir })),
     ),
   );
-  const layerSafeStorage = layerSafeStorageFor(encryptionAvailable, failDecrypt);
+  const layerSafeStorage = layerSafeStorageFor(encryptionAvailable, key);
   const layerDependencies = Layer.mergeAll(
     layerEnvironment,
     layerSafeStorage,
@@ -149,6 +152,9 @@ const withStore = <A, E, R>(
   }).pipe(Effect.provide(NodeServices.layer));
 
 describe("DesktopConnectionCatalogStore", () => {
+  const emptyCatalog =
+    '{"schemaVersion":1,"targets":[],"profiles":[],"credentials":[],"remoteDpopTokens":[],"disabledEnvironmentIds":[]}';
+
   it.effect("persists and reads an encrypted connection catalog", () =>
     withStore(
       Effect.gen(function* () {
@@ -289,67 +295,47 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
-  it.effect("surfaces malformed catalog documents without deleting them", () =>
-    withStore(
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
-        const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
-        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-        yield* fileSystem.writeFileString(catalogPath, "{not-json");
-
-        const error = yield* store.get.pipe(Effect.flip);
-        assert.instanceOf(
-          error,
-          DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreDocumentDecodeError,
-        );
-        assert.equal(error.catalogPath, catalogPath);
-        assert.exists(error.cause);
-        assert.equal(yield* fileSystem.readFileString(catalogPath), "{not-json");
-      }),
-    ),
-  );
-
-  it.effect("surfaces a catalog that can no longer be decrypted without deleting it", () =>
+  it.effect("preserves a catalog encrypted with a lost key and starts a fresh one", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-desktop-connection-catalog-test-",
       });
-      const failDecrypt = yield* Ref.make(false);
-      const layer = layerFor(baseDir, true, failDecrypt);
+      const key = yield* Ref.make("original-key");
       const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
-        Effect.provide(layer),
+        Effect.provide(layerFor(baseDir, true, key)),
       );
-
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
       assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":[]}'));
-      yield* Ref.set(failDecrypt, true);
-      const error = yield* store.get.pipe(Effect.flip);
-      assert.instanceOf(
-        error,
-        DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreProtectionError,
-      );
-      assert.equal(error.operation, "decrypt-catalog");
-      assert.equal(error.catalogPath, path.join(baseDir, "userdata", "connection-catalog.json"));
-      assert.instanceOf(error.cause, ElectronSafeStorage.ElectronSafeStorageDecryptError);
-      const decryptError = error.cause as ElectronSafeStorage.ElectronSafeStorageDecryptError;
-      assert.instanceOf(decryptError.cause, Error);
-      assert.equal(decryptError.cause.message, "invalid encrypted catalog");
-      assert.equal(
-        error.message,
-        `Desktop connection catalog protection failed during decrypt-catalog at ${path.join(baseDir, "userdata", "connection-catalog.json")}.`,
-      );
-      assert.notEqual(error.message, decryptError.message);
-      yield* Ref.set(failDecrypt, false);
-      assert.deepStrictEqual(yield* store.get, Option.some('{"schemaVersion":1,"targets":[]}'));
+      const original = yield* fileSystem.readFileString(catalogPath);
+      yield* Ref.set(key, "regenerated-key");
+
+      const results = yield* Effect.all([store.get, store.get], { concurrency: "unbounded" });
+      assert.deepStrictEqual(results, [Option.none(), Option.none()]);
+      const findBackups = Effect.gen(function* () {
+        const backups: Array<string> = [];
+        for (const name of yield* fileSystem.readDirectory(stateDir)) {
+          const entryPath = path.join(stateDir, name);
+          if (
+            entryPath !== catalogPath &&
+            (yield* fileSystem.readFileString(entryPath)) === original
+          ) {
+            backups.push(entryPath);
+          }
+        }
+        return backups;
+      });
+      assert.equal((yield* findBackups).length, 1);
+
+      const fresh = '{"schemaVersion":1,"targets":[],"profiles":[]}';
+      assert.isTrue(yield* store.set(fresh));
+      assert.deepStrictEqual(yield* store.get, Option.some(fresh));
+      assert.equal((yield* findBackups).length, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  const emptyCatalog =
-    '{"schemaVersion":1,"targets":[],"profiles":[],"credentials":[],"remoteDpopTokens":[],"disabledEnvironmentIds":[]}';
   const savedFilesHolding = Effect.fn(function* (stateDir: string, contents: string) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -392,9 +378,9 @@ describe("DesktopConnectionCatalogStore", () => {
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-desktop-connection-catalog-test-",
       });
-      const failDecrypt = yield* Ref.make(false);
+      const key = yield* Ref.make("original-key");
       const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
-        Effect.provide(layerFor(baseDir, true, failDecrypt)),
+        Effect.provide(layerFor(baseDir, true, key)),
       );
       const stateDir = path.join(baseDir, "userdata");
       assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":[]}'));
@@ -402,8 +388,8 @@ describe("DesktopConnectionCatalogStore", () => {
         path.join(stateDir, "connection-catalog.json"),
       );
 
-      yield* Ref.set(failDecrypt, true);
-      yield* store.get.pipe(Effect.flip);
+      yield* Ref.set(key, "regenerated-key");
+      assert.deepStrictEqual(yield* store.get, Option.none());
       assert.isTrue(yield* store.set(emptyCatalog));
 
       assert.isNotEmpty(yield* savedFilesHolding(stateDir, original));
@@ -490,16 +476,13 @@ describe("DesktopConnectionCatalogStore", () => {
           const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
           const original = yield* writeDevRunCatalog(catalogPath, catalog);
 
-          const error = yield* store.get.pipe(Effect.flip);
-          assert.instanceOf(
-            error,
-            DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreProtectionError,
-          );
+          assert.deepStrictEqual(yield* store.get, Option.none());
           assert.equal(yield* Ref.get(keychainReads), 0);
           assert.equal(yield* fileSystem.readFileString(catalogPath), original);
-          assert.deepStrictEqual(yield* fileSystem.readDirectory(stateDir), [
-            "connection-catalog.json",
-          ]);
+          assert.lengthOf(
+            yield* savedFilesHolding(stateDir, yield* fileSystem.readFileString(catalogPath)),
+            2,
+          );
         }),
       ),
     );
@@ -515,15 +498,12 @@ describe("DesktopConnectionCatalogStore", () => {
           });
           yield* fileSystem.writeFileString(catalogPath, document);
 
-          const error = yield* store.get.pipe(Effect.flip);
-          assert.instanceOf(
-            error,
-            DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreProtectionError,
-          );
+          assert.deepStrictEqual(yield* store.get, Option.none());
           assert.equal(yield* fileSystem.readFileString(catalogPath), document);
-          assert.deepStrictEqual(yield* fileSystem.readDirectory(stateDir), [
-            "connection-catalog.json",
-          ]);
+          assert.lengthOf(
+            yield* savedFilesHolding(stateDir, yield* fileSystem.readFileString(catalogPath)),
+            2,
+          );
         }),
       ),
     );

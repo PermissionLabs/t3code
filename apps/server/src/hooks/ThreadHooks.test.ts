@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -53,7 +54,7 @@ const layerFor = (settings: Parameters<typeof ServerSettings.layerTest>[0]) => {
     Layer.provideMerge(
       Layer.mergeAll(
         layerDatabase,
-        ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+        ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
         ProviderReplayHarness.layerWithRegistry(
           { name: "thread-hooks" },
           ProviderAdapterRegistry.layerFromAdapters([adapter]),

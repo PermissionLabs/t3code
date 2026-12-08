@@ -7,7 +7,6 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 
 import { deriveInstanceId } from "../../../../../../packages/client-runtime/src/providerInstanceIds.ts";
-import { modelWindows, summaryWindows } from "../../../provider/antigravityUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../../../provider/claudeUsageLimits.ts";
 import { codexRateLimitsToLimits } from "../../../provider/codexUsageLimits.ts";
 import { buildProviderUsageReport } from "./report.ts";
@@ -238,37 +237,10 @@ describe("buildProviderUsageReport", () => {
       },
     }).limits;
     const antigravityWindows = [
-      ...summaryWindows(
-        {
-          groups: [
-            {
-              displayName: leak,
-              buckets: [
-                {
-                  bucketId: "gemini-5h",
-                  window: "5h",
-                  displayName: leak,
-                  description: leak,
-                  remainingFraction: 0.5,
-                  resetTime: "2026-11-24T14:00:00Z",
-                },
-                {
-                  bucketId: `gemini-argon-${leak}`,
-                  window: "weekly",
-                  displayName: leak,
-                  remainingFraction: 0.4,
-                  resetTime: "2026-11-30T00:00:00Z",
-                },
-                { bucketId: leak, displayName: leak, remainingFraction: 0.3 },
-              ],
-            },
-          ],
-        },
-        NOW,
-      ),
-      ...modelWindows({
-        models: { [`gemini-${leak}`]: { quotaInfo: { remainingFraction: 0.2 } } },
-      }),
+      { id: "gemini-5h", label: leak, kind: "session" as const, usedPercent: 50 },
+      { id: `gemini-argon-${leak}`, label: leak, kind: "weekly" as const, usedPercent: 60 },
+      { id: leak, label: leak, kind: "other" as const, usedPercent: 70 },
+      { id: "gemini-quota", label: leak, kind: "other" as const, usedPercent: 80 },
     ];
     const report = buildProviderUsageReport({
       providers: [
@@ -328,29 +300,16 @@ describe("buildProviderUsageReport", () => {
         },
       },
     }).limits;
-    const untouchedReset = "2026-11-24T17:00:00.000Z";
     const antigravity = limits({
       windows: [
-        ...summaryWindows(
-          {
-            buckets: [
-              {
-                bucketId: "3p-5h",
-                window: "5h",
-                remainingFraction: 1,
-                resetTime: untouchedReset,
-              },
-            ],
-          },
-          NOW,
-        ),
-        ...modelWindows({
-          models: {
-            "gemini-pro": {
-              quotaInfo: { remainingFraction: 0.6, resetTime: "2026-11-25T00:00:00Z" },
-            },
-          },
-        }),
+        { id: "3p-5h", label: "3P", kind: "session", usedPercent: 0, windowDurationMins: 300 },
+        {
+          id: "gemini-quota",
+          label: "Gemini",
+          kind: "other",
+          usedPercent: 40,
+          resetsAt: "2026-11-25T00:00:00Z",
+        },
       ],
     });
     const report = buildProviderUsageReport({
