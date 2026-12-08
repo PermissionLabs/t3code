@@ -44,7 +44,37 @@ import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
 import { resolveSidebarRouteReveal } from "./sidebar/routeReveal";
 
+import { groupDelegatedChildren } from "./sidebar/delegatedChildren";
+
 const localEnvironmentId = EnvironmentId.make("environment-local");
+
+describe("groupDelegatedChildren", () => {
+  const parent = makeThreadFixture();
+  const parentRef = scopeThreadRef(parent.environmentId, parent.id);
+  const remote = {
+    ...parent,
+    environmentId: EnvironmentId.make("macbook"),
+    delegatedFrom: { ...parentRef, title: parent.title },
+  };
+  const child = {
+    ...remote,
+    id: ThreadId.make("nested"),
+    delegatedFrom: null,
+    lineage: {
+      ...remote.lineage,
+      relationshipToParent: "subagent" as const,
+      parentThreadId: remote.id,
+    },
+  };
+  const remoteKey = threadKey(scopeThreadRef(remote.environmentId, remote.id));
+  it("groups local descendants of a remote delegate exactly once under the scoped parent", () => {
+    const groups = groupDelegatedChildren([child, parent, remote, remote], new Set([remoteKey]));
+    expect([...groups]).toEqual([[scopedThreadKey(parentRef), [child, remote]]]);
+  });
+  it("leaves a remote delegate listed independently when its parent is unavailable", () => {
+    expect(groupDelegatedChildren([remote], new Set([remoteKey])).size).toBe(0);
+  });
+});
 
 describe("deleteSelectedThreadEntries", () => {
   const entries = [{ threadKey: "one" }, { threadKey: "two" }, { threadKey: "three" }] as const;

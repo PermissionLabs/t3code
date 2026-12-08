@@ -12,6 +12,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import * as shelfHooks from "../state/olderSettledShelf";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -44,6 +45,7 @@ import { I18nProvider } from "../i18n/I18nProvider";
 import {
   readEnvironmentServerConfigLoaded,
   readThreadShell,
+  useDelegatedUnderParent,
   useProjects,
   useQuietThreadShells,
   useServerConfigs,
@@ -226,6 +228,107 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
     title: `Thread ${index}`,
   });
 }
+
+it("discloses linked delegates once and keeps counts visible while collapsed", async () => {
+  using stack = new DisposableStack();
+  const local = project("local-project");
+  const remote = { ...project("remote-project"), environmentId: EnvironmentId.make("macbook") };
+  const parent = {
+    ...threadShell(local.id, 0),
+    runningSubagentCount: 4,
+    pendingSubagentRequest: "approval" as const,
+  };
+  const delegatedFrom = { ...scopeThreadRef(parent.environmentId, parent.id), title: parent.title };
+  const child = {
+    ...threadShell(remote.id, 1),
+    environmentId: remote.environmentId,
+    delegatedFrom,
+    hasPendingApprovals: true,
+  };
+  const working = makeThreadFixture({
+    id: ThreadId.make("working-delegate"),
+    title: "Working delegate",
+    environmentId: remote.environmentId,
+    projectId: remote.id,
+    delegatedFrom,
+    connectionPhase: "connected",
+    runtime: {
+      status: "running",
+      activeRunId: RunId.make("delegate-run"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerName: "codex",
+      lastError: null,
+      updatedAt: "2026-06-20T00:05:00.000Z",
+    },
+    latestRun: {
+      runId: RunId.make("delegate-run"),
+      status: "running",
+      requestedAt: "2026-06-20T00:00:00.000Z",
+      startedAt: "2026-06-20T00:00:00.000Z",
+      completedAt: null,
+      assistantMessageId: null,
+    },
+  });
+  vi.mocked(useProjects).mockReturnValue([local, remote]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([parent, child, working]);
+  vi.mocked(useEnvironmentIdentities).mockReturnValue([
+    { environmentId: local.environmentId, label: "Local" },
+    { environmentId: remote.environmentId, label: "MacBook" },
+  ]);
+  vi.mocked(useDelegatedUnderParent).mockReturnValue(
+    new Set(
+      [child, working].map((thread) => threadKey(scopeThreadRef(thread.environmentId, thread.id))),
+    ),
+  );
+  stack.defer(() => {
+    vi.mocked(useProjects).mockRestore();
+    vi.mocked(useQuietThreadShells).mockRestore();
+    vi.mocked(useEnvironmentIdentities).mockRestore();
+    vi.mocked(useDelegatedUnderParent).mockRestore();
+  });
+
+  const root = createRootRoute({
+    component: () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    ),
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/" }),
+      createRoute({ getParentRoute: () => root, path: "/$environmentId/$threadId" }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/local/thread-0"] }),
+    disableGlobalCatchBoundary: true,
+  });
+  await using screen = await render(
+    <I18nProvider>
+      <RouterProvider router={router} />
+    </I18nProvider>,
+    { router: false },
+  );
+  const summary = screen.getByText(
+    /Subagents and delegated threads.*in progress: 1.*Attention needed: 1/i,
+  );
+  const childRow = screen.getByText(/Thread 1 · MacBook/i);
+  await expect.element(summary).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /Thread 0.*local-project/ }))
+    .toBeVisible();
+  await expect.element(screen.getByRole("img", { name: "4 subagents running" })).toBeVisible();
+  await expect.element(childRow).not.toBeVisible();
+  await summary.click();
+  await expect.element(childRow).toBeVisible();
+  expect(screen.container.querySelectorAll('[data-sidebar-row="macbook:thread-1"]')).toHaveLength(
+    0,
+  );
+  await summary.click();
+  await expect.element(childRow).not.toBeVisible();
+  await summary.click();
+  await childRow.click();
+  expect(router.state.location.pathname).toBe("/macbook/thread-1");
+});
 
 describe("sidebar render isolation", () => {
   // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads

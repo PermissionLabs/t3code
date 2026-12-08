@@ -273,6 +273,8 @@ import {
   useComboboxFilter,
 } from "./ui/combobox";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
+import { DelegatedThreadDisclosure } from "./sidebar/DelegatedThreadDisclosure";
+import { groupDelegatedChildren } from "./sidebar/delegatedChildren";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
@@ -1165,6 +1167,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
+  const delegatedChildren = groupDelegatedChildren(threads, delegatedUnderParent);
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
@@ -1228,6 +1231,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setDepartingThreadKey((current) => (current === threadKey ? null : current));
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const rowLayout = resolveSidebarRowLayout(storedRowLayout);
+  const projectNameHidden = rowLayout.hidden.some((token) => token.id === "projectName");
   // Pinning from a row keeps rows in place while the menu is open.
   const projectScopeItems = useOrderWhileOpen(
     lookupProjectScopeItems,
@@ -3720,6 +3724,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
+                      const children = delegatedChildren.get(threadKey);
+                      const projectDisplayName =
+                        projectDisplayNameByKey.get(
+                          `${thread.environmentId}:${thread.projectId}`,
+                        ) ?? null;
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
                       const rowVariant = folderRow
@@ -3794,10 +3803,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           projectIconFallbacks={projectIconFallbacksByKey.get(
                             `${thread.environmentId}:${thread.projectId}`,
                           )}
-                          projectDisplayName={
-                            projectDisplayNameByKey.get(
-                              `${thread.environmentId}:${thread.projectId}`,
-                            ) ?? null
+                          projectDisplayName={projectDisplayName}
+                          delegatedThreadDisclosure={
+                            children ? (
+                              <DelegatedThreadDisclosure
+                                threads={children}
+                                projectDisplayName={
+                                  rowVariant !== "card" || projectNameHidden
+                                    ? projectDisplayName
+                                    : null
+                                }
+                                activeThreadKey={routeThreadKey}
+                                environmentLabelById={environmentLabelById}
+                                onThreadActivate={navigateToThread}
+                              />
+                            ) : undefined
                           }
                           providerEntryByInstanceId={
                             providerEntriesByEnvironment.get(thread.environmentId) ??
