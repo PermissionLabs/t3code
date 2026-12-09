@@ -41,10 +41,7 @@ export const LinkOriginBadge = memo(function LinkOriginBadge(props: {
             render: (
               <button
                 type="button"
-                aria-label={gt("Open {title} on {machine}", {
-                  title: source?.title ?? "",
-                  machine: label,
-                })}
+                aria-label={gt`Open ${{ title: source?.title ?? "" }} on ${{ machine: label }}`}
                 onClick={open}
               />
             ),

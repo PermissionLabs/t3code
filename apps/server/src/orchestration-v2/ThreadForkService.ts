@@ -102,8 +102,11 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       // The remote parent delegated or launched the source thread, not its forks.
       // A takeover is of that thread only: a fork of it starts fenced again until a person here
       // messages the fork, so a link cannot fork its way out of the fence.
+      // Nor is a fork a step of the run its source was one of, or part of its move.
       const {
         delegatedFrom: _delegatedFrom,
+        workflowRun: _workflowRun,
+        handoff: _handoff,
         launchedFrom: _launchedFrom,
         linkFenceRelease: _linkFenceRelease,
         ...inherited
@@ -143,6 +146,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         pinnedAt: null,
         pinOrderKey: null,
         activeOrderKey: null,
+        activeOrderAt: null,
         autoSettleDisabledAt: null,
         // A guest link belongs to the thread it was made for.
         guestShare: null,
