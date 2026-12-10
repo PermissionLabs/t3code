@@ -234,6 +234,12 @@ overrides:
   # tar 7.5.22 has CVE-2026-140229/140230/140231, fixed only in 8.0.0. Only app-builder-lib
   # and node-gyp (build-time packaging and native builds) pull it in, both asking for ^7.5.7.
   "tar@<8.0.0": ^8.0.0
+  # css-what 6.2.2 and 7.0.0 have CVE-2026-141399/141400/141401, fixed only in 8.1.0. css-select
+  # 4, 5 and 6 and svgo pull it in and use only parse, isTraversal, stringify and the token enums.
+  "css-what@<8.1.0": ^8.1.0
+  # glob 13.0.7 has CVE-2026-144291, fixed in 14.0.6. Only @electron/asar 4 asks for it. glob 7.2.3
+  # (@electron/asar 3, rimraf 2) stays: those call the callback API that later majors removed.
+  "glob@13": ^14.0.7
 
 packageExtensions:
   # Our patch makes @effect/vitest import vite-plus/test. A catalog: spec here
