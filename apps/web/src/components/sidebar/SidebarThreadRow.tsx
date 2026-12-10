@@ -668,7 +668,8 @@ type SidebarThreadRowProps = {
   variant: "card" | "slim" | "folder" | "folder-multiline";
   layout: SidebarRowLayout;
   navigationParent?: string | undefined;
-  delegatedThreadDisclosure?: ReactNode;
+  delegatedThreadToggle?: ReactNode;
+  delegatedThreadTree?: ReactNode;
   variantAction: SidebarSweepAction;
   settlementSupported: boolean;
   snoozeSupported: boolean;
@@ -1697,7 +1698,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         },
   );
   const middleFolds = resolvedLines.middle === null;
-  const bottomFolds = resolvedLines.bottom === null;
+  const bottomFolds = resolvedLines.bottom === null && props.delegatedThreadToggle == null;
   const tokensFor = (line: "top" | "middle" | "bottom") => resolvedLines[line] ?? [];
   // A time that ends the top line sits in the status slot, where hover swaps it for row controls.
   // Read from the layout: agents folded in from another line join after it.
@@ -1721,6 +1722,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       )}
     >
       {renderLine("bottom", tokensFor("bottom"))}
+      {props.delegatedThreadToggle ? (
+        <span className={resolvedLines.bottom === null ? "ml-auto shrink-0" : "shrink-0"}>
+          {props.delegatedThreadToggle}
+        </span>
+      ) : null}
     </div>
   );
   const titleLineItems = renderLine("middle", tokensFor("middle"));
@@ -1804,9 +1810,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {draftIndicator}
             {title}
             {multiline ? titleLineItems : null}
-            {!multiline && props.delegatedThreadDisclosure != null && shows("subagents")
+            {!multiline && props.delegatedThreadToggle != null && shows("subagents")
               ? subagentsBadge
               : null}
+            {!multiline ? props.delegatedThreadToggle : null}
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
@@ -1984,7 +1991,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </div>
           {multiline ? metaLine : null}
         </ThreadHoverCardTrigger>
-        {props.delegatedThreadDisclosure}
+        {props.delegatedThreadTree}
       </li>
     );
   }
@@ -2174,7 +2181,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           {metaLine}
         </div>
       </ThreadHoverCardTrigger>
-      {props.delegatedThreadDisclosure}
+      {props.delegatedThreadTree}
     </li>
   );
 });

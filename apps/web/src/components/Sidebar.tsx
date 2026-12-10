@@ -273,8 +273,12 @@ import {
   useComboboxFilter,
 } from "./ui/combobox";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
-import { DelegatedThreadDisclosure } from "./sidebar/DelegatedThreadDisclosure";
-import { groupDelegatedChildren } from "./sidebar/delegatedChildren";
+import {
+  DelegatedThreadToggle,
+  DelegatedThreadTree,
+  useDelegatedExpansion,
+} from "./sidebar/DelegatedThreadDisclosure";
+import { groupDelegatedChildren, partitionDelegatedChildren } from "./sidebar/delegatedChildren";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
@@ -1168,6 +1172,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             : thread,
         );
   const delegatedChildren = groupDelegatedChildren(threads, delegatedUnderParent);
+  const { expandedKeys: expandedDelegatedKeys, toggleKey: toggleDelegatedKey } =
+    useDelegatedExpansion();
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
@@ -1231,7 +1237,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setDepartingThreadKey((current) => (current === threadKey ? null : current));
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const rowLayout = resolveSidebarRowLayout(storedRowLayout);
-  const projectNameHidden = rowLayout.hidden.some((token) => token.id === "projectName");
   // Pinning from a row keeps rows in place while the menu is open.
   const projectScopeItems = useOrderWhileOpen(
     lookupProjectScopeItems,
@@ -3725,6 +3730,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
                       const children = delegatedChildren.get(threadKey);
+                      const partitionedChildren = children
+                        ? partitionDelegatedChildren(children)
+                        : null;
+                      const delegatedExpanded =
+                        partitionedChildren !== null &&
+                        partitionedChildren.active.length > 0 &&
+                        expandedDelegatedKeys.has(threadKey);
                       const projectDisplayName =
                         projectDisplayNameByKey.get(
                           `${thread.environmentId}:${thread.projectId}`,
@@ -3804,17 +3816,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             `${thread.environmentId}:${thread.projectId}`,
                           )}
                           projectDisplayName={projectDisplayName}
-                          delegatedThreadDisclosure={
-                            children ? (
-                              <DelegatedThreadDisclosure
-                                threads={children}
-                                projectDisplayName={
-                                  rowVariant !== "card" || projectNameHidden
-                                    ? projectDisplayName
-                                    : null
-                                }
+                          delegatedThreadToggle={
+                            partitionedChildren !== null &&
+                            partitionedChildren.active.length > 0 ? (
+                              <DelegatedThreadToggle
+                                partitioned={partitionedChildren}
+                                expanded={delegatedExpanded}
+                                onToggle={() => toggleDelegatedKey(threadKey)}
+                              />
+                            ) : undefined
+                          }
+                          delegatedThreadTree={
+                            delegatedExpanded && partitionedChildren !== null ? (
+                              <DelegatedThreadTree
+                                partitioned={partitionedChildren}
                                 activeThreadKey={routeThreadKey}
                                 environmentLabelById={environmentLabelById}
+                                providerEntriesByEnvironment={providerEntriesByEnvironment}
                                 onThreadActivate={navigateToThread}
                               />
                             ) : undefined

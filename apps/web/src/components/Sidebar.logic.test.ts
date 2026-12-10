@@ -44,7 +44,7 @@ import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
 import { resolveSidebarRouteReveal } from "./sidebar/routeReveal";
 
-import { groupDelegatedChildren } from "./sidebar/delegatedChildren";
+import { groupDelegatedChildren, partitionDelegatedChildren } from "./sidebar/delegatedChildren";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
 
@@ -73,6 +73,83 @@ describe("groupDelegatedChildren", () => {
   });
   it("leaves a remote delegate listed independently when its parent is unavailable", () => {
     expect(groupDelegatedChildren([remote], new Set([remoteKey])).size).toBe(0);
+  });
+});
+
+describe("partitionDelegatedChildren", () => {
+  it("sorts active children by approval, input, working, done and separates settled children", () => {
+    const base = makeThreadFixture({
+      environmentId: EnvironmentId.make("macbook"),
+      connectionPhase: "connected",
+      delegatedFrom: {
+        environmentId: localEnvironmentId,
+        threadId: ThreadId.make("parent"),
+        title: "Parent",
+      },
+    });
+    const done = {
+      ...base,
+      id: ThreadId.make("done"),
+      title: "Done child",
+      updatedAt: "2026-06-20T00:05:00.000Z",
+    };
+    const working = makeThreadFixture({
+      id: ThreadId.make("working"),
+      title: "Working child",
+      environmentId: EnvironmentId.make("macbook"),
+      connectionPhase: "connected",
+      delegatedFrom: base.delegatedFrom,
+      updatedAt: "2026-06-20T00:04:00.000Z",
+      runtime: {
+        status: "running",
+        activeRunId: RunId.make("run-w"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "codex",
+        lastError: null,
+        updatedAt: "2026-06-20T00:04:00.000Z",
+      },
+      latestRun: {
+        runId: RunId.make("run-w"),
+        status: "running",
+        requestedAt: "2026-06-20T00:03:00.000Z",
+        startedAt: "2026-06-20T00:03:00.000Z",
+        completedAt: null,
+        assistantMessageId: null,
+      },
+    });
+    const input = {
+      ...base,
+      id: ThreadId.make("input"),
+      title: "Input child",
+      hasPendingUserInput: true,
+      updatedAt: "2026-06-20T00:02:00.000Z",
+    };
+    const approval = {
+      ...base,
+      id: ThreadId.make("approval"),
+      title: "Approval child",
+      hasPendingApprovals: true,
+      updatedAt: "2026-06-20T00:01:00.000Z",
+    };
+    const settled = {
+      ...base,
+      id: ThreadId.make("settled"),
+      title: "Settled child",
+      settledAt: "2026-06-20T00:06:00.000Z",
+      settledOverride: "settled" as const,
+    };
+
+    const result = partitionDelegatedChildren([done, settled, working, input, approval]);
+    expect(result.active.map((item) => [item.thread.id, item.status])).toEqual([
+      [approval.id, "approval"],
+      [input.id, "input"],
+      [working.id, "working"],
+      [done.id, "done"],
+    ]);
+    expect(result.settled.map((item) => item.thread.id)).toEqual([settled.id]);
+    expect(result.needsInputCount).toBe(2);
+    expect(result.workingCount).toBe(1);
+    expect(result.doneCount).toBe(1);
   });
 });
 

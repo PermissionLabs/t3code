@@ -269,15 +269,24 @@ it("discloses linked delegates once and keeps counts visible while collapsed", a
       assistantMessageId: null,
     },
   });
+  const settledChild = {
+    ...threadShell(remote.id, 2),
+    environmentId: remote.environmentId,
+    delegatedFrom,
+    settledOverride: "settled" as const,
+    settledAt: "2026-06-20T00:06:00.000Z",
+  };
   vi.mocked(useProjects).mockReturnValue([local, remote]);
-  vi.mocked(useQuietThreadShells).mockReturnValue([parent, child, working]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([parent, child, working, settledChild]);
   vi.mocked(useEnvironmentIdentities).mockReturnValue([
     { environmentId: local.environmentId, label: "Local" },
     { environmentId: remote.environmentId, label: "MacBook" },
   ]);
   vi.mocked(useDelegatedUnderParent).mockReturnValue(
     new Set(
-      [child, working].map((thread) => threadKey(scopeThreadRef(thread.environmentId, thread.id))),
+      [child, working, settledChild].map((thread) =>
+        threadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      ),
     ),
   );
   stack.defer(() => {
@@ -308,25 +317,37 @@ it("discloses linked delegates once and keeps counts visible while collapsed", a
     </I18nProvider>,
     { router: false },
   );
-  const summary = screen.getByText(
-    /Subagents and delegated threads.*in progress: 1.*Attention needed: 1/i,
-  );
-  const childRow = screen.getByText(/Thread 1 · MacBook/i);
-  await expect.element(summary).toBeVisible();
+  const toggle = screen.getByRole("button", {
+    name: /Subagents and delegated threads.*in progress: 1.*Attention needed: 1/i,
+  });
+  await expect.element(toggle).toBeVisible();
+  await expect.element(toggle).toHaveTextContent("2");
   await expect
     .element(screen.getByRole("button", { name: /Thread 0.*local-project/ }))
     .toBeVisible();
   await expect.element(screen.getByRole("img", { name: "4 subagents running" })).toBeVisible();
-  await expect.element(childRow).not.toBeVisible();
-  await summary.click();
+  expect(screen.container.querySelector('[data-testid="delegated-thread-tree"]')).toBeNull();
+  await toggle.click();
+  const childRow = screen.getByRole("button", { name: /Thread 1.*MacBook.*Approval/i });
   await expect.element(childRow).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /Working delegate.*MacBook/i }))
+    .toBeVisible();
   expect(screen.container.querySelectorAll('[data-sidebar-row="macbook:thread-1"]')).toHaveLength(
     0,
   );
-  await summary.click();
-  await expect.element(childRow).not.toBeVisible();
-  await summary.click();
-  await childRow.click();
+  // Settled children are tucked behind the +1 Settled toggle by default.
+  expect(screen.container.textContent).not.toContain("Thread 2");
+  const settledToggle = screen.getByTestId("delegated-settled-toggle");
+  await expect.element(settledToggle).toHaveTextContent("+1 Settled");
+  await settledToggle.click();
+  await expect
+    .element(screen.getByRole("button", { name: /Thread 2.*MacBook.*Settled/i }))
+    .toBeVisible();
+  await toggle.click();
+  expect(screen.container.querySelector('[data-testid="delegated-thread-tree"]')).toBeNull();
+  await toggle.click();
+  await screen.getByRole("button", { name: /Thread 1.*MacBook.*Approval/i }).click();
   expect(router.state.location.pathname).toBe("/macbook/thread-1");
 });
 
