@@ -58,7 +58,11 @@ const layerFor = (settings: Parameters<typeof ServerSettings.layerTest>[0]) => {
         ProviderReplayHarness.layerWithRegistry(
           { name: "thread-hooks" },
           ProviderAdapterRegistry.layerFromAdapters([adapter]),
-          { databaseLayer: layerDatabase, runEffectWorker: false, delegatedTaskLifecycle: true },
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            settings: { delegatedTaskLifecycle: true },
+          },
         ),
       ),
     ),

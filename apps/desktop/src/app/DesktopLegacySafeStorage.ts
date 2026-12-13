@@ -69,8 +69,8 @@ export const layerDisabled = Layer.succeed(
   DesktopLegacySafeStorage,
   DesktopLegacySafeStorage.of({
     enabled: false,
-    decrypt: Effect.fn("DesktopLegacySafeStorage.decryptDisabled")(function* () {
-      return Option.none<string>();
-    }),
+    decrypt: Effect.fn("DesktopLegacySafeStorage.decryptDisabled")(() =>
+      Effect.succeed(Option.none<string>()),
+    ),
   }),
 );
