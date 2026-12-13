@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - builds Chromium OSCrypt fixtures.
+// oxlint-disable effecttsgo/node-builtin-import -- builds Chromium OSCrypt fixtures.
 import * as NodeCrypto from "node:crypto";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";

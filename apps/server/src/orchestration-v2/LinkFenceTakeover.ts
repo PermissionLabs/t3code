@@ -94,7 +94,7 @@ export const dispatchFromUserClient = Effect.fn("LinkFenceTakeover.dispatchFromU
   ) {
     const stamped = ThreadManagement.withCreationProvenance(command, {
       createdBy: "user",
-      creationSource: "creationSource" in command ? command.creationSource : "web",
+      creationSource: ("creationSource" in command ? command.creationSource : undefined) ?? "web",
     });
     yield* releaseOnUserMessage(stamped, session);
     return yield* ThreadMessageIntake.dispatchCommand(stamped, sender);

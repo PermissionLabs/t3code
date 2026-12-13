@@ -356,6 +356,7 @@ export const make = Effect.fn("ForkRolloutService.make")(function* () {
     if (current?.status !== "running") {
       if (yield* Ref.get(unsavedCancel)) {
         yield* save(() => ({})).pipe(
+          Effect.tapError((cause) => Effect.logWarning("Fork rollout cancel was not saved", cause)),
           Effect.mapError(() => new ForkRolloutError({ reason: CANCEL_UNSAVED })),
         );
         yield* Ref.set(unsavedCancel, false);
