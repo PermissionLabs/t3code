@@ -25018,6 +25018,7 @@
   "ab3eb29c2afd79f9": "Wymaga odpowiedzi",
   "bb587c71ad619254": "Nie udało się załadować subagentów",
   "56a3cb02e961194c": "Brak subagentów",
+  "8755d32c6f6ba379": "Brak subagentów",
   "1108860eb12b1a2c": "Proaktywnie otwieraj panele subagentów, pull requestów i zmian",
   "5343a6d5a58c9fee": "Najpierw otwieraj aktywnych subagentów i powiązane pull requesty. Poza tym otwieraj Zmiany dla edycji w co najmniej 3 plikach lub 50 wierszach.",
   "03f05e395eb0ecad": "proaktywnie automatycznie otwórz subagenci agenci diff pull request pr prawy panel agent zakończenie",

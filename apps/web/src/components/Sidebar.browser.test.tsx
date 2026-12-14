@@ -352,6 +352,15 @@ it("discloses linked delegates once and keeps counts visible while collapsed", a
   await toggle.click();
   await screen.getByRole("button", { name: /Thread 1.*MacBook.*Approval/i }).click();
   expect(router.state.location.pathname).toBe("/macbook/thread-1");
+
+  vi.mocked(useQuietThreadShells).mockReturnValue([parent, settledChild]);
+  await toggle.click();
+  const historyToggle = screen.getByTestId("delegated-thread-toggle");
+  await expect.element(historyToggle).toHaveTextContent("1");
+  await historyToggle.click();
+  await expect
+    .element(screen.getByRole("button", { name: /Thread 2.*MacBook.*Settled/i }))
+    .toBeVisible();
 });
 
 describe("sidebar render isolation", () => {

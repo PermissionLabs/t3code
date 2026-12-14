@@ -1521,6 +1521,7 @@ type ShellThreadRow = {
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
   readonly has_actionable_proposed_plan: number;
+  readonly has_subagent_threads: number;
 };
 
 type ShellRunRow = {
@@ -2439,6 +2440,7 @@ type ShellThreadState = {
   readonly hasActionableProposedPlan: boolean;
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
   readonly runningSubagentCount: number;
+  readonly hasSubagentThreads: boolean;
   readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
   readonly goal: OrchestrationV2ThreadShell["goal"];
   readonly itemCount: number;
@@ -2634,6 +2636,7 @@ function shellFromState(input: {
     (input.state.pendingBackgroundTasks?.some((task) => task.kind === "subagent") ?? false)
       ? { runningSubagentCount: input.state.runningSubagentCount }
       : {}),
+    ...(input.state.hasSubagentThreads ? { hasSubagentThreads: true } : {}),
     providerInstanceHistory: input.state.providerInstanceHistory,
     goal: input.state.goal,
     itemCount: input.state.itemCount,
@@ -10622,6 +10625,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               t.thread_id,
               t.payload_json,
               t.fork_run_ids_json,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_threads child
+                WHERE CASE WHEN json_valid(child.payload_json)
+                    THEN json_extract(child.payload_json, '$.lineage.rootThreadId') END
+                  = json_extract(t.payload_json, '$.lineage.rootThreadId')
+                  AND child.deleted_at IS NULL AND child.archived_at IS NULL
+                  AND json_extract(child.payload_json, '$.lineage.parentThreadId') = t.thread_id
+                  AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+              ) AS has_subagent_threads,
               CASE
                 WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
                   AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
@@ -11607,6 +11619,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
           runningSubagentCount,
+          hasSubagentThreads: row.has_subagent_threads === 1,
           providerInstanceHistory: providerInstanceHistoryForShell({
             threadId: thread.id,
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],

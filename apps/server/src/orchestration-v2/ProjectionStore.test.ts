@@ -3111,7 +3111,12 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
     yield* createThread({ name: "root", worktreePath });
     yield* createThread({ name: "child", parent: "root", root: "root", worktreePath });
     yield* createThread({ name: "grandchild", parent: "child", root: "root" });
-    yield* createThread({ name: "archived-child", parent: "root", root: "root", archived: true });
+    yield* createThread({
+      name: "archived-child",
+      parent: "grandchild",
+      root: "root",
+      archived: true,
+    });
     yield* createThread({ name: "other", worktreePath: "/repo" });
     yield* createThread({ name: "other-child", parent: "other", root: "other", worktreePath });
     yield* createThread({
@@ -3134,6 +3139,11 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
     assert.sameMembers([...(yield* family(id("root")))], tree);
     assert.sameMembers([...(yield* family(id("grandchild")))], tree);
     assert.deepEqual([...(yield* family(id("missing")))], []);
+
+    const parentWithoutItsChildren = yield* store.getShellSnapshot({ threadIds: [id("root")] });
+    assert.isTrue(parentWithoutItsChildren.threads[0]?.hasSubagentThreads);
+    const grandchild = yield* store.getThreadShell(id("grandchild"));
+    assert.isUndefined(grandchild?.hasSubagentThreads);
 
     // Includes another root's idle child on the same path, which a shell may leave out, under any
     // spelling of that path. POSIX paths keep their case.

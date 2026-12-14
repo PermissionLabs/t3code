@@ -3735,17 +3735,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       // The tree row of the project folder this row sits in.
                       folderRow?: string,
                     ) => {
-                      const threadKey = scopedThreadKey(
-                        scopeThreadRef(thread.environmentId, thread.id),
-                      );
+                      const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+                      const threadKey = scopedThreadKey(threadRef);
                       const children = delegatedChildren.get(threadKey);
-                      const partitionedChildren = children
-                        ? partitionDelegatedChildren(children)
-                        : null;
-                      const delegatedExpanded =
-                        partitionedChildren !== null &&
-                        partitionedChildren.active.length > 0 &&
-                        expandedDelegatedKeys.has(threadKey);
+                      const hasLocalHistory = thread.source.hasSubagentThreads === true;
+                      const partitionedChildren =
+                        children || hasLocalHistory
+                          ? partitionDelegatedChildren(children ?? [])
+                          : null;
+                      const delegatedExpanded = expandedDelegatedKeys.has(threadKey);
                       const projectDisplayName =
                         projectDisplayNameByKey.get(
                           `${thread.environmentId}:${thread.projectId}`,
@@ -3844,8 +3842,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           )}
                           projectDisplayName={projectDisplayName}
                           delegatedThreadToggle={
-                            partitionedChildren !== null &&
-                            partitionedChildren.active.length > 0 ? (
+                            partitionedChildren !== null ? (
                               <DelegatedThreadToggle
                                 partitioned={partitionedChildren}
                                 expanded={delegatedExpanded}
@@ -3857,6 +3854,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             delegatedExpanded && partitionedChildren !== null ? (
                               <DelegatedThreadTree
                                 partitioned={partitionedChildren}
+                                historyOf={hasLocalHistory ? threadRef : null}
                                 activeThreadKey={routeThreadKey}
                                 environmentLabelById={environmentLabelById}
                                 providerEntriesByEnvironment={providerEntriesByEnvironment}

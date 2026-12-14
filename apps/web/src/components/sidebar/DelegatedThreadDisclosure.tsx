@@ -1,10 +1,14 @@
 import { useState } from "react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadProviderStack } from "@t3tools/client-runtime/state/models";
+import { threadFamilyRead } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { ChevronRightIcon, CircleCheckIcon, CircleDashedIcon, GitForkIcon } from "lucide-react";
 import { useGT } from "gt-react";
 import { cn } from "~/lib/utils";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { threadFamilies } from "../../state/threads";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { type SidebarProviderEntry } from "./SidebarThreadRow";
 import { type DelegatedChildItem, type PartitionedDelegatedChildren } from "./delegatedChildren";
@@ -32,8 +36,7 @@ export function DelegatedThreadToggle({
   onToggle: () => void;
 }) {
   const gt = useGT();
-  const count = partitioned.active.length;
-  if (count === 0) return null;
+  const count = partitioned.active.length || partitioned.settled.length;
 
   const ariaParts = [gt`Subagents and delegated threads`];
   if (partitioned.workingCount > 0) {
@@ -67,7 +70,7 @@ export function DelegatedThreadToggle({
         />
       ) : null}
       <GitForkIcon aria-hidden className="size-3 shrink-0 opacity-75" />
-      <span>{count}</span>
+      {count > 0 ? <span>{count}</span> : null}
       <ChevronRightIcon
         aria-hidden
         className={cn(
@@ -141,14 +144,48 @@ function ChildStatusIndicator({ status }: { status: DelegatedChildItem["status"]
   }
 }
 
+function DelegatedThreadHistory({
+  threadRef,
+  hasRows,
+}: {
+  threadRef: ScopedThreadRef;
+  hasRows: boolean;
+}) {
+  const { environmentId, threadId } = threadRef;
+  useAtomMount(threadFamilies.mountAtom(environmentId, threadId, "sidebar"));
+  const read = threadFamilyRead(useAtomValue(threadFamilies.familyAtom(environmentId, threadId)));
+  const gt = useGT();
+  if (read === "failed") {
+    return (
+      <li>
+        <button
+          type="button"
+          className="cursor-pointer px-2 py-0.5 text-2xs text-muted-foreground"
+          onClick={() => threadFamilies.refresh(appAtomRegistry, environmentId, threadId)}
+        >
+          {gt`Couldn't load work. Click to retry.`}
+        </button>
+      </li>
+    );
+  }
+  if (hasRows) return null;
+  return (
+    <li role="status" className="px-2 py-0.5 text-2xs text-muted-foreground">
+      {read === "pending" ? gt`Loading…` : gt`No subagents yet`}
+    </li>
+  );
+}
+
 export function DelegatedThreadTree({
   partitioned,
+  historyOf,
   activeThreadKey,
   environmentLabelById,
   providerEntriesByEnvironment,
   onThreadActivate,
 }: {
   partitioned: PartitionedDelegatedChildren;
+  historyOf: ScopedThreadRef | null;
   activeThreadKey: string | null;
   environmentLabelById: ReadonlyMap<EnvironmentId, string>;
   providerEntriesByEnvironment: ReadonlyMap<string, ReadonlyMap<string, SidebarProviderEntry>>;
@@ -157,7 +194,7 @@ export function DelegatedThreadTree({
   const gt = useGT();
   const [showSettled, setShowSettled] = useState(false);
 
-  if (partitioned.active.length === 0) return null;
+  const hasActiveChildren = partitioned.active.length > 0;
 
   const renderChild = (item: DelegatedChildItem) => {
     const ref = scopeThreadRef(item.thread.environmentId, item.thread.id);
@@ -217,8 +254,8 @@ export function DelegatedThreadTree({
       onPointerDown={(event) => event.stopPropagation()}
     >
       {partitioned.active.map(renderChild)}
-      {showSettled ? partitioned.settled.map(renderChild) : null}
-      {partitioned.settled.length > 0 ? (
+      {showSettled || !hasActiveChildren ? partitioned.settled.map(renderChild) : null}
+      {hasActiveChildren && partitioned.settled.length > 0 ? (
         <li className="relative before:pointer-events-none before:absolute before:top-1/2 before:-left-2.5 before:h-px before:w-2 before:bg-border/50">
           <button
             type="button"
@@ -229,6 +266,12 @@ export function DelegatedThreadTree({
             {showSettled ? `− ${gt`Settled`}` : `+${partitioned.settled.length} ${gt`Settled`}`}
           </button>
         </li>
+      ) : null}
+      {historyOf !== null ? (
+        <DelegatedThreadHistory
+          threadRef={historyOf}
+          hasRows={hasActiveChildren || partitioned.settled.length > 0}
+        />
       ) : null}
     </ul>
   );
