@@ -12089,7 +12089,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                      JOIN orchestration_v2_projection_threads t ON t.thread_id = item.thread_id
                      WHERE t.deleted_at IS NULL
                        AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
-                       AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled'))
+                       AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+                       -- Antigravity leaves a finished subagent idle; an active run is caught above.
+                       AND item.status <> 'idle')
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads provider_thread
                      JOIN orchestration_v2_projection_threads t ON t.thread_id = provider_thread.thread_id
                      WHERE t.deleted_at IS NULL

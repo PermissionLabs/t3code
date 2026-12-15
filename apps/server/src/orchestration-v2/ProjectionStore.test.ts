@@ -1966,6 +1966,68 @@ const addOrphanedRecoveryCandidate = Effect.fn("addOrphanedRecoveryCandidate")(f
   return threadId;
 });
 
+it.effect("an idle subagent left by a finished turn does not hold a server update", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addOrphanedRecoveryCandidate("update-idle");
+    assert.isTrue(yield* store.hasPendingUpdateWork());
+
+    const command = (yield* store.getThreadProjection(threadId)).turnItems[0]!;
+    const runId = RunId.make("run:update-idle:missing");
+    const at = command.updatedAt;
+    yield* store.apply({
+      id: EventId.make("event:update-idle:command-done"),
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      driver,
+      occurredAt: at,
+      payload: { ...command, status: "completed", completedAt: at },
+    });
+    assert.isFalse(yield* store.hasPendingUpdateWork());
+
+    const nodeId = NodeId.make("node:update-idle:subagent");
+    const emitSubagent = (status: "idle" | "running") =>
+      store.apply({
+        id: EventId.make(`event:update-idle:subagent-${status}`),
+        type: "turn-item.updated",
+        threadId,
+        runId,
+        nodeId,
+        driver,
+        occurredAt: at,
+        payload: {
+          id: TurnItemId.make("item:update-idle:subagent"),
+          type: "subagent",
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status,
+          title: "Photographer",
+          startedAt: at,
+          completedAt: status === "idle" ? at : null,
+          updatedAt: at,
+          subagentId: nodeId,
+          origin: "provider_native",
+          driver,
+          providerInstanceId,
+          childThreadId: null,
+          prompt: "Shoot the hero image",
+          result: null,
+        },
+      });
+    yield* emitSubagent("idle");
+    assert.isFalse(yield* store.hasPendingUpdateWork());
+    yield* emitSubagent("running");
+    assert.isTrue(yield* store.hasPendingUpdateWork());
+  }).pipe(Effect.provide(layerTest)),
+);
+
 const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const now = yield* DateTime.now;
