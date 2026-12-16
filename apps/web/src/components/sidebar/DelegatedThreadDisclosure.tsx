@@ -254,8 +254,8 @@ export function DelegatedThreadTree({
       onPointerDown={(event) => event.stopPropagation()}
     >
       {partitioned.active.map(renderChild)}
-      {showSettled || !hasActiveChildren ? partitioned.settled.map(renderChild) : null}
-      {hasActiveChildren && partitioned.settled.length > 0 ? (
+      {showSettled ? partitioned.settled.map(renderChild) : null}
+      {partitioned.settled.length > 0 ? (
         <li className="relative before:pointer-events-none before:absolute before:top-1/2 before:-left-2.5 before:h-px before:w-2 before:bg-border/50">
           <button
             type="button"
