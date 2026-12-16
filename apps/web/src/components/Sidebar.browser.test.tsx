@@ -358,6 +358,11 @@ it("discloses linked delegates once and keeps counts visible while collapsed", a
   const historyToggle = screen.getByTestId("delegated-thread-toggle");
   await expect.element(historyToggle).toHaveTextContent("1");
   await historyToggle.click();
+  // With no active children, settled children still stay behind their toggle.
+  const onlySettledToggle = screen.getByTestId("delegated-settled-toggle");
+  await expect.element(onlySettledToggle).toHaveTextContent("+1 Settled");
+  expect(screen.container.textContent).not.toContain("Thread 2");
+  await onlySettledToggle.click();
   await expect
     .element(screen.getByRole("button", { name: /Thread 2.*MacBook.*Settled/i }))
     .toBeVisible();
