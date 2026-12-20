@@ -93,6 +93,7 @@ function checkStatus(
 
 export type WatchDetail = Pick<
   PullRequestDetail,
+  | "provider"
   | "state"
   | "baseBranch"
   | "headSha"
@@ -158,6 +159,7 @@ export const read = Effect.fn("PermissionLabsWatchReader.read")(function* (
 
   const pull = yield* decode(pullSchema, `pulls/${number}`);
   const detail: WatchDetail = {
+    provider: SourceControlProviderKind.make("github"),
     state: pull.merged ? "merged" : pull.state,
     baseBranch: pull.base.ref,
     headSha: pull.head.sha,
