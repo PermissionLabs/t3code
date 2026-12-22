@@ -1633,11 +1633,6 @@ export const ServerSettings = Schema.Struct({
   /** Beta: guest links for this machine's threads. Off refuses new links and pauses existing ones. */
   guestSharingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
-   * Beta: thread groups, for this machine's threads on every client and for its agents. Off hides
-   * groups and refuses agent edits; threads keep their group.
-   */
-  linkedEnvironmentsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /**
    * Treats settling as putting delegated work away. A parent agent hears when a task's thread
    * is settled, made active again, archived or deleted, here or on a linked machine (polled
    * after the task finishes). A settled parent is not woken: its task results wait until it is
@@ -1670,6 +1665,10 @@ export const ServerSettings = Schema.Struct({
     ),
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /**
+   * Beta: thread groups, for this machine's threads on every client and for its agents. Off hides
+   * groups and refuses agent edits; threads keep their group.
+   */
   threadGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: durable workflows from the workflows folder of the T3 home. Off runs none of them. */
   workflowsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
@@ -2449,7 +2448,6 @@ export const ServerSettingsPatch = Schema.Struct({
   hiddenThreadTags: Schema.optionalKey(Schema.Array(Schema.String)),
   hideTaggedThreads: Schema.optionalKey(Schema.Boolean),
   guestSharingEnabled: Schema.optionalKey(Schema.Boolean),
-  linkedEnvironmentsEnabled: Schema.optionalKey(Schema.Boolean),
   delegatedTaskLifecycle: Schema.optionalKey(Schema.Boolean),
   launchedThreadTracking: Schema.optionalKey(Schema.Boolean),
   releaseLinkFenceOnUserTakeover: Schema.optionalKey(Schema.Boolean),
