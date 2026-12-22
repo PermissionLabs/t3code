@@ -247,11 +247,11 @@ overrides:
   # cross-spawn 7.0.6 has CVE-2026-137197 (GHSA-w3gc-668g-rf8f) and CVE-2026-137198
   # (GHSA-m6qr-m48x-3xhh), fixed in 7.1.1 on the same major line.
   "cross-spawn@<7.1.1": ^7.1.1
-  # tar 7.5.22 has CVE-2026-140229/140230/140231, fixed only in 8.0.0. app-builder-lib, node-gyp
-  # and @mapbox/node-pre-gyp (build-time packaging and native builds) ask for 7.x. The server's own
-  # tar stays on upstream's 7.x pin: its handoff scratch code uses the 7.x extract API.
+  # tar 7.5.22 has CVE-2026-140229/140230/140231, fixed only in 8.0.0. app-builder-lib and
+  # @mapbox/node-pre-gyp ask for 7.x. node-pre-gyp's own tar calls break on 8, but @vercel/nft only
+  # uses its find. node-gyp 12 also breaks on 8 when it downloads Electron headers; 13 uses 8 itself.
   "app-builder-lib>tar": ^8.0.0
-  "node-gyp>tar": ^8.0.0
+  "@electron/rebuild>node-gyp": ^13.2.0
   "@mapbox/node-pre-gyp>tar": ^8.0.0
   # css-what 6.2.2 and 7.0.0 have CVE-2026-141399/141400/141401, fixed only in 8.1.0. css-select
   # 4, 5 and 6 and svgo pull it in and use only parse, isTraversal, stringify and the token enums.
