@@ -58,6 +58,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { PROMPT_SUGGESTION_INSTRUCTION } from "@t3tools/provider-core/server/promptSuggestion";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
@@ -741,6 +742,17 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     nativeThreadId: () =>
       thread?.currentProviderThread().nativeThreadRef?.nativeId ?? "fake-codex-thread-1",
   };
+});
+
+/** Runs `action`, then waits for the provider thread snapshot it publishes. */
+const publishingThread = Effect.fnUntraced(function* <A, E, R>(
+  harness: AdapterHarness.AdapterHarness,
+  action: Effect.Effect<A, E, R>,
+) {
+  const seen = new Set(harness.eventsOf("provider_thread.updated"));
+  const result = yield* action;
+  yield* harness.awaitEventOf("provider_thread.updated", (event) => !seen.has(event));
+  return result;
 });
 
 describe("CodexAdapter session lifecycle & initialize", () => {
@@ -4980,12 +4992,151 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
       const second = yield* thread.startTurn("anything else?");
       yield* second.awaitStarted();
       yield* emit("tests", "completed");
-      yield* Queue.take(continuationSignal);
+      yield* (yield* Queue.take(continuationSignal)).dispatchIfCurrent!(Effect.void);
       yield* emit("login", "completed");
-      yield* Queue.take(continuationSignal);
+      const wake = yield* Queue.take(continuationSignal);
       yield* complete("fake-codex-turn-2");
       yield* second.awaitTerminal();
-      assert.deepEqual(rosters().slice(-4), ["login!", "login!,tests", "login!", ""]);
+      // The wake has no run yet, so a parent must not take this thread's last answer as final.
+      const waiting = thread.currentProviderThread().pendingBackgroundTasks ?? [];
+      assert.isTrue(backgroundWorkHoldsCompletion(waiting));
+      assert.isTrue(yield* harness.session.hasPendingBackgroundWork!);
+      yield* publishingThread(
+        harness,
+        wake.dispatchIfCurrent!(
+          Effect.sync(() => {
+            assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, waiting);
+          }),
+        ),
+      );
+      assert.deepEqual(rosters().slice(-5), ["login!", "login!,tests", "login!", "login", ""]);
+      assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { end: "completed" as const, outcome: "dispatched" as const },
+    { end: "completed" as const, outcome: "dispatch failed" as const },
+    { end: "completed" as const, outcome: "stopped" as const },
+    { end: "interrupted" as const, outcome: undefined },
+  ])(
+    "wakes once for an awaited command that ends just before its turn is $end ($outcome)",
+    ({ end, outcome }) =>
+      Effect.gen(function* () {
+        const { harness, thread, controller, nativeThreadId, continuationRequests } =
+          yield* openCodexHarness({
+            scenario: `codex-bg-end-race-${end}-${outcome}`,
+            client: { onTurnStart: () => Effect.void },
+          });
+        const emit = (status: "inProgress" | "completed") =>
+          controller.emitCommand({
+            threadId: nativeThreadId(),
+            turnId: "fake-codex-turn-1",
+            id: "login",
+            command: BG_COMMAND,
+            processId: "4242",
+            status,
+          });
+        const waits = () =>
+          (thread.currentProviderThread().pendingBackgroundTasks ?? []).map(
+            ({ taskId, awaited, needsUserAction }) => ({ taskId, awaited, needsUserAction }),
+          );
+
+        const turn = yield* thread.startTurn("log in");
+        yield* turn.awaitStarted();
+        yield* emit("inProgress");
+        yield* harness.session.awaitBackgroundTasks!({
+          providerThread: thread.currentProviderThread(),
+          taskIds: ["4242"],
+          awaited: true,
+          needsUserAction: true,
+        });
+        yield* emit("completed");
+        yield* emit("completed");
+        assert.isEmpty(continuationRequests);
+        yield* controller.completeTurn({
+          threadId: nativeThreadId(),
+          turnId: "fake-codex-turn-1",
+          status: end,
+        });
+        const terminal = yield* turn.awaitTerminal();
+        yield* emit("completed");
+        yield* controller.emitNotification("thread/closed", { threadId: "unrelated-thread" });
+        if (outcome === undefined) {
+          assert.isEmpty(continuationRequests);
+          assert.deepEqual(waits(), []);
+          return;
+        }
+
+        assert.lengthOf(continuationRequests, 1);
+        assert.deepEqual(waits(), [{ taskId: "login", awaited: true, needsUserAction: undefined }]);
+        const [wake] = continuationRequests;
+        if (outcome === "stopped") {
+          yield* publishingThread(
+            harness,
+            harness.session.interruptTurn({
+              providerThread: thread.currentProviderThread(),
+              providerTurnId: terminal.providerTurnId,
+              requestRuntimeRestart: true,
+            }),
+          );
+          assert.isTrue(Option.isNone(yield* wake!.dispatchIfCurrent!(Effect.void)));
+        } else {
+          const dispatched = yield* publishingThread(
+            harness,
+            wake!.dispatchIfCurrent!(
+              outcome === "dispatched" ? Effect.void : Effect.fail("no run"),
+            ).pipe(Effect.exit),
+          );
+          assert.equal(Exit.isSuccess(dispatched), outcome === "dispatched");
+        }
+        assert.deepEqual(waits(), []);
+        assert.lengthOf(continuationRequests, 1);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("wakes for an awaited command whose completion Codex never sent", () =>
+    Effect.gen(function* () {
+      const { harness, thread, controller, nativeThreadId, continuationRequests } =
+        yield* openCodexHarness({
+          scenario: "codex-bg-lost-completion",
+          client: { onTurnStart: () => Effect.void },
+        });
+      const emit = (status: "inProgress" | "completed") =>
+        controller.emitCommand({
+          threadId: nativeThreadId(),
+          turnId: "fake-codex-turn-1",
+          id: "login",
+          command: BG_COMMAND,
+          processId: "4242",
+          status,
+        });
+      const turn = yield* thread.startTurn("log in");
+      yield* turn.awaitStarted();
+      yield* emit("inProgress");
+      yield* harness.session.awaitBackgroundTasks!({
+        providerThread: thread.currentProviderThread(),
+        taskIds: ["4242"],
+        awaited: true,
+        needsUserAction: true,
+      });
+      yield* controller.completeTurn({
+        threadId: nativeThreadId(),
+        turnId: "fake-codex-turn-1",
+        status: "completed",
+      });
+      yield* turn.awaitTerminal();
+      yield* harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) =>
+          e.providerThread.pendingBackgroundTasks?.[0]?.awaited === true &&
+          e.providerThread.pendingBackgroundTasks[0].needsUserAction === undefined,
+      );
+      assert.isEmpty(continuationRequests);
+      yield* TestClock.adjust("5 seconds");
+      yield* emit("completed");
+      assert.lengthOf(continuationRequests, 1);
+      yield* publishingThread(harness, continuationRequests[0]!.dispatchIfCurrent!(Effect.void));
       assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );

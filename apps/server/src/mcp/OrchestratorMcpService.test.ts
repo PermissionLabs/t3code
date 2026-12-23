@@ -4598,7 +4598,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
             providerInstanceId: ProviderInstanceId.make("codex"),
             childThreadId: ThreadId.make("thread:b-child"),
           },
-          { taskId: "task-tests", kind: "command", awaited: true },
+          { taskId: "task-tests", kind: "command", awaited: true, needsUserAction: true },
         ]
       : [],
   });
@@ -4689,7 +4689,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
                 description: "Review the diff",
                 childThreadId: ThreadId.make("thread:b-child"),
               },
-              { taskId: "task-tests", kind: "command", awaited: true },
+              { taskId: "task-tests", kind: "command", awaited: true, needsUserAction: true },
             ],
           ],
         ],

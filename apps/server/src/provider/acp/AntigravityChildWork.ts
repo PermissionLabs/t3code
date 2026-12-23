@@ -10,6 +10,7 @@ import type {
   OrchestrationV2NativeChildWork,
 } from "@t3tools/contracts";
 import type {
+  AcpBackgroundTaskCommand,
   AcpPromptBackgroundActivity,
   AcpSubagentTranscriptEntry,
 } from "@t3tools/provider-acp/server/adapter";
@@ -1514,10 +1515,15 @@ function finishedBackgroundTask(content: string) {
  * agy returns a backgrounded command to the model as a `RUNNING` step that names a task id,
  * and never rewrites that step. The end arrives later as a system finish notice or as the result
  * of a `manage_task` cancel call. A task announced before `agentStartedAt` belonged to an earlier
- * agent process and died with it.
+ * agent process and died with it. `live` holds each task's announcement.
  */
-function hasLiveBackgroundTask(steps: ReadonlyArray<TranscriptStep>, agentStartedAt: number) {
-  const live = new Set<string>();
+function readBackgroundTasks(steps: ReadonlyArray<TranscriptStep>, agentStartedAt: number) {
+  const live = new Map<string, string>();
+  const ended = new Set<string>();
+  const end = (taskId: string) => {
+    live.delete(taskId);
+    ended.add(taskId);
+  };
   let calls: ReadonlyArray<string | undefined> = [];
   let resultIndex = 0;
   for (const step of steps) {
@@ -1531,7 +1537,7 @@ function hasLiveBackgroundTask(steps: ReadonlyArray<TranscriptStep>, agentStarte
         step.type === "SYSTEM_MESSAGE" && step.content !== undefined
           ? finishedBackgroundTask(step.content)
           : undefined;
-      if (finished !== undefined) live.delete(finished);
+      if (finished !== undefined) end(finished);
       continue;
     }
     const call = calls[resultIndex];
@@ -1540,14 +1546,16 @@ function hasLiveBackgroundTask(steps: ReadonlyArray<TranscriptStep>, agentStarte
     if (content === undefined) continue;
     if (call === "manage_task") {
       const cancelled = BACKGROUND_TASK_CANCELLED.exec(content)?.[1];
-      if (cancelled !== undefined) live.delete(cancelled);
+      if (cancelled !== undefined) end(cancelled);
       continue;
     }
-    if (!isRunningStep(step) || !recordedSince(step, agentStartedAt)) continue;
+    if (!isRunningStep(step)) continue;
     const taskId = BACKGROUND_TASK_STARTED.exec(content)?.[1];
-    if (taskId !== undefined) live.add(taskId);
+    if (taskId === undefined) continue;
+    if (recordedSince(step, agentStartedAt)) live.set(taskId, content);
+    else ended.add(taskId);
   }
-  return live.size > 0;
+  return { live, ended };
 }
 
 async function readDiskSwarmMembersByConversationId(
@@ -2301,38 +2309,92 @@ async function readWorkerTranscriptProgress(
     bytes,
     lastStepIndex,
     hasOpenToolCall,
-    hasRunningCommand: (current && runsCommand) || hasLiveBackgroundTask(steps, agentStartedAt),
+    hasRunningCommand:
+      (current && runsCommand) || readBackgroundTasks(steps, agentStartedAt).live.size > 0,
     hasUntimedRunningCommand: runsCommand && planner?.created_at === undefined,
   };
 }
 
-/** The command lines agy recorded for these background task ids. Unknown ids add nothing. */
+const stepToolCallId = safely((payload) =>
+  text(message(message(payload, STEP_METADATA), METADATA_TOOL_CALL), 1),
+);
+
+/** A task is numbered after its command's step, and that step names the tool call. */
+async function readTaskToolCallIds(
+  profileRoot: string,
+  sessionId: string,
+  taskIds: Iterable<string>,
+): Promise<ReadonlyMap<string, string>> {
+  const toolCallIds = new Map<string, string>();
+  const file = await antigravityManagedPath(
+    profileRoot,
+    ["antigravity-acp", "conversations", `${sessionId}.db`],
+    "file",
+  );
+  if (file === undefined) return toolCallIds;
+  const database = new NodeSqlite.DatabaseSync(file.path, { readOnly: true });
+  try {
+    const readStep = database.prepare(
+      "SELECT step_payload FROM steps WHERE idx = ? AND step_format = 0 AND length(step_payload) <= ?",
+    );
+    for (const taskId of taskIds) {
+      const [owner, step] = taskId.split("/task-");
+      if (owner !== sessionId || step === undefined || !/^\d{1,9}$/.test(step)) continue;
+      const payload = payloadOf(readStep.get(Number(step), MAX_STEP_BYTES));
+      const toolCallId = payload === undefined ? undefined : stepToolCallId(payload);
+      if (toolCallId !== undefined) toolCallIds.set(taskId, toolCallId);
+    }
+  } finally {
+    database.close();
+  }
+  return toolCallIds;
+}
+
+/**
+ * The commands behind agy's background tasks: every task its transcript still has running, plus
+ * the requested ones the transcript does not mention yet. Tasks known to have ended are left out.
+ */
 export const readAntigravityBackgroundTaskCommands = Effect.fn(
   "readAntigravityBackgroundTaskCommands",
 )(function* (input: {
   readonly profileDirectory: string;
   readonly sessionId: string;
   readonly taskIds: ReadonlyArray<string>;
+  /** Clock millis when the current agent process started. */
+  readonly agentStartedAt: number;
 }) {
-  const none: ReadonlySet<string> = new Set();
+  const none: ReadonlyMap<string, AcpBackgroundTaskCommand> = new Map();
   if (!NATIVE_ID.test(input.sessionId)) return none;
-  const read = async (): Promise<ReadonlySet<string>> => {
+  const read = async (): Promise<typeof none> => {
     const profileRoot = await antigravityProfileRoot(input.profileDirectory);
     if (profileRoot === undefined) return none;
     const transcript = await readTranscriptTail(profileRoot, input.sessionId);
-    return new Set(
-      transcript?.steps.flatMap(({ content }) => {
-        const taskId =
-          content === undefined ? undefined : BACKGROUND_TASK_STARTED.exec(content)?.[1];
-        if (content === undefined || taskId === undefined || !input.taskIds.includes(taskId)) {
-          return [];
-        }
+    const { live, ended } = readBackgroundTasks(transcript?.steps ?? [], input.agentStartedAt);
+    const taskIds = new Set([...live.keys(), ...input.taskIds.filter((id) => !ended.has(id))]);
+    const toolCallIds = await readTaskToolCallIds(profileRoot, input.sessionId, taskIds).catch(
+      () => new Map<string, string>(),
+    );
+    return new Map(
+      [...taskIds].flatMap((taskId) => {
+        const toolCallId = toolCallIds.get(taskId);
         // The command can span lines, so it ends only where agy's next field starts.
-        const command = content
-          .split("\nTask Description: ")[1]
+        const command = live
+          .get(taskId)
+          ?.split("\nTask Description: ")[1]
           ?.split("\nTask logs are available at: ")[0]
           ?.trim();
-        return command ? [command] : [];
+        return toolCallId === undefined && !command
+          ? []
+          : [
+              [
+                taskId,
+                {
+                  ...(toolCallId === undefined ? {} : { toolCallId }),
+                  // T3 has the call's command from the bounded tool payload.
+                  ...(command ? { command: boundAntigravityToolText(command) } : {}),
+                },
+              ] as const,
+            ];
       }),
     );
   };

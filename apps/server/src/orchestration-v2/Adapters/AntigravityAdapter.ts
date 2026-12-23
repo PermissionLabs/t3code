@@ -520,8 +520,17 @@ export function makeAntigravityAcpAdapterFlavor(
               profileDirectory,
               sessionId,
             }),
-          backgroundTaskCommands: (sessionId: string, taskIds: ReadonlyArray<string>) =>
-            readAntigravityBackgroundTaskCommands({ profileDirectory, sessionId, taskIds }),
+          backgroundTaskCommands: (
+            sessionId: string,
+            taskIds: ReadonlyArray<string>,
+            agentStartedAt: number,
+          ) =>
+            readAntigravityBackgroundTaskCommands({
+              profileDirectory,
+              sessionId,
+              taskIds,
+              agentStartedAt,
+            }),
           readPromptBackgroundActivity: (sessionId: string, agentStartedAt: number) =>
             readAntigravityPromptBackgroundActivity({
               profileDirectory,

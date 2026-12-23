@@ -449,6 +449,8 @@ export const OrchestratorMcpThreadBackgroundTask = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyString),
   /** The agent waits on this command or monitor. Other kinds always hold the thread. */
   awaited: Schema.optional(Schema.Literal(true)),
+  /** Only the user can end it, such as a sign-in. */
+  needsUserAction: Schema.optional(Schema.Literal(true)),
   childThreadId: Schema.optional(ThreadId),
 });
 export type OrchestratorMcpThreadBackgroundTask = typeof OrchestratorMcpThreadBackgroundTask.Type;

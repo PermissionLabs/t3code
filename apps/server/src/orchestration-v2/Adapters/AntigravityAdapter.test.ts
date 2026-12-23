@@ -197,6 +197,14 @@ const tStep = (
   ...extra,
 });
 
+const taskStep = (index: number, commandLine: string, created_at = "2026-12-06T05:13:40Z") =>
+  tStep(
+    index,
+    "GENERIC",
+    `Tool is running as a background task with task id: ${SESSION_ID}/task-${index}\nTask Description: ${commandLine}\nTask logs are available at: file:///tmp/log`,
+    { status: "RUNNING", created_at },
+  );
+
 const makeAgyProfile = Effect.fn("makeAgyProfile")(function* (prefix = "t3-agy-") {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -305,46 +313,38 @@ const makeAgyProfile = Effect.fn("makeAgyProfile")(function* (prefix = "t3-agy-"
         db.close();
       }
     });
-  const writePlannerStep = (
-    index: number,
-    options?: { readonly status?: number; readonly withToolCall?: boolean },
-  ) =>
+  const protoField = (n: number, body: Uint8Array | string) => {
+    const varint = (v: number): Buffer =>
+      v > 127
+        ? Buffer.concat([Buffer.from([(v & 0x7f) | 0x80]), varint(v >>> 7)])
+        : Buffer.from([v]);
+    const bytes = Buffer.from(body);
+    return Buffer.concat([varint((n << 3) | 2), varint(bytes.length), bytes]);
+  };
+  const writeStep = (index: number, type: number, status: number, payload: Uint8Array) =>
     Effect.sync(() => {
-      const varint = (v: number) => {
-        const bytes: number[] = [];
-        let rem = v;
-        do {
-          let b = rem & 0x7f;
-          rem >>>= 7;
-          if (rem > 0) b |= 0x80;
-          bytes.push(b);
-        } while (rem > 0);
-        return Buffer.from(bytes);
-      };
-      const field = (n: number, body: Uint8Array) =>
-        Buffer.concat([varint((n << 3) | 2), varint(body.length), body]);
-      const body = options?.withToolCall
-        ? Buffer.concat([
-            field(1, Buffer.from("Running tool.")),
-            field(7, field(1, Buffer.from("call_1"))),
-          ])
-        : field(1, Buffer.from("Recovered reply."));
       const db = new NodeSqlite.DatabaseSync(dbPath);
       try {
         db.exec(
           "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
         );
-        db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?)").run(
-          index,
-          15,
-          options?.status ?? 3,
-          0,
-          field(20, body),
-        );
+        db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?)").run(index, type, status, 0, payload);
       } finally {
         db.close();
       }
     });
+  const writePlannerStep = (
+    index: number,
+    options?: { readonly status?: number; readonly withToolCall?: boolean },
+  ) => {
+    const body = options?.withToolCall
+      ? Buffer.concat([protoField(1, "Running tool."), protoField(7, protoField(1, "call_1"))])
+      : protoField(1, "Recovered reply.");
+    return writeStep(index, 15, options?.status ?? 3, protoField(20, body));
+  };
+  /** The record that ties the background task `task-<index>` to its tool call. */
+  const writeCommandStep = (index: number, toolCallId: string) =>
+    writeStep(index, 21, 3, protoField(5, protoField(4, protoField(1, toolCallId))));
   return {
     dir,
     dbPath,
@@ -357,6 +357,7 @@ const makeAgyProfile = Effect.fn("makeAgyProfile")(function* (prefix = "t3-agy-"
     seedSwarmWorker,
     appendStep,
     writePlannerStep,
+    writeCommandStep,
   };
 });
 
@@ -611,6 +612,17 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     awaitPromptSettled,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
   };
+});
+
+/** Runs `action`, then waits for the provider thread snapshot it publishes. */
+const publishingThread = Effect.fnUntraced(function* <A, E, R>(
+  harness: AdapterHarness.AdapterHarness,
+  action: Effect.Effect<A, E, R>,
+) {
+  const seen = new Set(harness.eventsOf("provider_thread.updated"));
+  const result = yield* action;
+  yield* harness.awaitEventOf("provider_thread.updated", (event) => !seen.has(event));
+  return result;
 });
 
 describe("AntigravityAdapter compaction", () => {
@@ -1986,7 +1998,12 @@ describe("AntigravityAdapter work after the prompt ends", () => {
 
   it.effect("ends the run when t3_background_wait releases a running command", () =>
     Effect.gen(function* () {
-      const agy = yield* openRunningCommand({ WaitMsBeforeAsync: 10000 });
+      const profile = yield* makeAgyProfile("t3-ag-release-");
+      const agy = yield* openRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        { profileDirectory: profile.dir },
+      );
+      yield* profile.writeTranscript(SESSION_ID, [taskStep(2, agy.command.title)]);
       const turn = yield* agy.thread.startTurn("chart");
       yield* agy.awaitPromptSettled();
       const original = agy.harness
@@ -2050,19 +2067,10 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* agy.awaitPromptSettled();
       const loginTask = `${SESSION_ID}/task-2`;
       const testsTask = `${SESSION_ID}/task-4`;
-      yield* profile.writeTranscript(
-        SESSION_ID,
-        [
-          [loginTask, login.title],
-          [testsTask, tests.title],
-        ].map(([taskId, commandLine], index) => ({
-          step_index: index * 2 + 2,
-          type: "GENERIC",
-          status: "RUNNING",
-          created_at: "2026-12-06T05:13:40Z",
-          content: `Tool is running as a background task with task id: ${taskId}\nTask Description: ${commandLine}\nTask logs are available at: file:///tmp/log`,
-        })),
-      );
+      yield* profile.writeTranscript(SESSION_ID, [
+        taskStep(2, login.title),
+        taskStep(4, tests.title),
+      ]);
       const wait = (taskId: string, input: { awaited?: boolean; needsUserAction?: boolean }) =>
         agy.harness.session.awaitBackgroundTasks!({
           providerThread: agy.thread.currentProviderThread(),
@@ -2112,9 +2120,104 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("changes the wait only of the command a task id is recorded for", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-ag-task-ids-");
+      const commandLine = "npm run login";
+      const command = (toolCallId: string) => ({
+        toolCallId,
+        kind: "execute" as const,
+        title: commandLine,
+        rawInput: { CommandLine: commandLine },
+      });
+      const [first, second] = [command("call_first"), command("call_second")];
+      const agy = yield* openRunningCommand(
+        {},
+        {
+          profileDirectory: profile.dir,
+          initialToolCalls: [first, second].map((tool) => ({
+            sessionUpdate: "tool_call",
+            ...tool,
+            status: "in_progress",
+          })),
+        },
+      );
+      const turn = yield* agy.thread.startTurn("log in twice");
+      yield* agy.awaitPromptSettled();
+      const task = (index: number) => `${SESSION_ID}/task-${index}`;
+      const wait = (indexes: ReadonlyArray<number>, awaited = true) =>
+        agy.harness.session.awaitBackgroundTasks!({
+          providerThread: agy.thread.currentProviderThread(),
+          taskIds: indexes.map(task),
+          awaited,
+          ...(awaited ? { needsUserAction: true } : {}),
+        }).pipe(Effect.map(({ matched }) => matched));
+      const finish = (tool: typeof first) =>
+        agy
+          .send(u.cmdDone(tool))
+          .pipe(
+            Effect.andThen(
+              agy.harness.awaitEventOf(
+                "turn_item.updated",
+                (e) =>
+                  e.turnItem.nativeItemRef?.nativeId === tool.toolCallId &&
+                  e.turnItem.status === "completed",
+              ),
+            ),
+          );
+      const waitsOnUser = () =>
+        (agy.thread.currentProviderThread().pendingBackgroundTasks ?? []).flatMap((entry) =>
+          entry.needsUserAction ? [entry.taskId] : [],
+        );
+
+      assert.deepEqual(yield* wait([2]), []);
+      const steps = [
+        taskStep(1, commandLine, "1969-12-31T00:00:00Z"),
+        taskStep(2, commandLine),
+        taskStep(4, commandLine),
+      ];
+      yield* profile.writeTranscript(SESSION_ID, steps);
+      assert.deepEqual(yield* wait([2, 4]), []);
+      assert.deepEqual(waitsOnUser(), []);
+
+      yield* profile.writeCommandStep(1, "call_before_restart");
+      yield* profile.writeCommandStep(2, first.toolCallId);
+      yield* profile.writeCommandStep(4, second.toolCallId);
+      assert.deepEqual(yield* publishingThread(agy.harness, wait([1, 4, 99])), [task(4)]);
+      assert.deepEqual(waitsOnUser(), [second.toolCallId]);
+
+      yield* finish(first);
+      assert.deepEqual(yield* wait([2], false), []);
+      yield* profile.writeTranscript(SESSION_ID, [
+        ...steps,
+        tStep(
+          5,
+          "SYSTEM_MESSAGE",
+          `[Message] sender=${task(2)} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task(2)}" finished with result: ok`,
+          { source: "SYSTEM" },
+        ),
+      ]);
+      assert.deepEqual(yield* wait([1, 2], false), []);
+      assert.deepEqual(waitsOnUser(), [second.toolCallId]);
+
+      yield* finish(second);
+      yield* profile.writeTranscript(SESSION_ID, [
+        ...steps,
+        tStep(6, "PLANNER_RESPONSE", "Logged in."),
+      ]);
+      yield* agy.send(u.msg("Logged in."));
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      assert.deepEqual(waitsOnUser(), []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("drops a wait on the user when Stop interrupts the held turn", () =>
     Effect.gen(function* () {
-      const agy = yield* openRunningCommand({});
+      const profile = yield* makeAgyProfile("t3-ag-user-stop-");
+      const agy = yield* openRunningCommand({}, { profileDirectory: profile.dir });
+      yield* profile.writeTranscript(SESSION_ID, [taskStep(2, agy.command.title)]);
       const turn = yield* agy.thread.startTurn("log in");
       yield* agy.awaitPromptSettled();
       yield* agy.harness.session.awaitBackgroundTasks!({
@@ -2126,6 +2229,11 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* agy.harness.awaitEventOf(
         "provider_thread.updated",
         (e) => e.providerThread.pendingBackgroundTasks?.[0]?.needsUserAction === true,
+      );
+      // The user can take longer than a silent command may.
+      yield* TestClock.adjust("2 hours");
+      assert.isTrue(
+        agy.thread.currentProviderThread().pendingBackgroundTasks?.[0]?.needsUserAction,
       );
       yield* turn.interrupt();
       assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
@@ -3475,6 +3583,77 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
         assert.equal(agy.spawnCount(), 2);
         assert.deepEqual(resumedSessions, [SESSION_ID]);
       }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("waits again on an earlier turn's command after releasing it", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-agy-rewait-");
+      const answered = yield* Queue.unbounded<number>();
+      const agy = yield* openRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        {
+          profileDirectory: profile.dir,
+          agentVersion: "1.5.29",
+          holdsFirstPrompt: true,
+          skipInitialUsage: true,
+          onFollowUpPrompt: ({ attempt, send }) =>
+            send(u.msg(`Answer ${attempt}.`)).pipe(
+              Effect.andThen(Queue.offer(answered, attempt)),
+              Effect.as(undefined),
+            ),
+        },
+      );
+      yield* profile.writeTranscript(SESSION_ID, [taskStep(2, agy.command.title)]);
+      const endReply = Effect.fnUntraced(function* (index: number) {
+        yield* profile.writePlannerStep(index, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+      });
+      const waits = () =>
+        (agy.thread.currentProviderThread().pendingBackgroundTasks ?? []).map(
+          (task) => `${task.taskId}${task.needsUserAction ? "!" : ""}`,
+        );
+      const taskIds = [`${SESSION_ID}/task-2`];
+      const wait = (input: { readonly awaited: boolean; readonly needsUserAction?: boolean }) =>
+        publishingThread(
+          agy.harness,
+          agy.harness.session.awaitBackgroundTasks!({
+            providerThread: agy.thread.currentProviderThread(),
+            taskIds,
+            ...input,
+          }),
+        ).pipe(Effect.map(({ matched }) => assert.deepEqual(matched, taskIds)));
+
+      const turn1 = yield* agy.thread.startTurn("turn 1");
+      yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) => e.turnItem.type === "assistant_message",
+      );
+      yield* endReply(10);
+      assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+      assert.deepEqual(waits(), [agy.command.toolCallId]);
+
+      const turn2 = yield* agy.thread.startTurn("turn 2");
+      yield* Queue.take(answered);
+      yield* wait({ awaited: false });
+      assert.deepEqual(waits(), []);
+      yield* wait({ awaited: true, needsUserAction: true });
+      assert.deepEqual(waits(), [`${agy.command.toolCallId}!`]);
+      yield* endReply(11);
+      assert.equal((yield* turn2.awaitTerminal()).status, "completed");
+      yield* TestClock.adjust("2 hours");
+      assert.deepEqual(waits(), [`${agy.command.toolCallId}!`]);
+
+      const turn3 = yield* agy.thread.startTurn("turn 3");
+      yield* Queue.take(answered);
+      yield* wait({ awaited: false });
+      yield* wait({ awaited: true });
+      yield* endReply(12);
+      assert.equal((yield* turn3.awaitTerminal()).status, "completed");
+      assert.deepEqual(waits(), [agy.command.toolCallId]);
+      yield* TestClock.adjust("2 hours");
+      assert.deepEqual(waits(), []);
+    }).pipe(Effect.provide(layerSession)),
   );
 
   // regression: #53466 detach running non-daemon command after reply end so queued turns run and wake
