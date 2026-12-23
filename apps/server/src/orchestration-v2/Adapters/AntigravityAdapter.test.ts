@@ -2024,6 +2024,115 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("lists a wait on the user while the held turn runs, until that command ends", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-ag-user-wait-");
+      const command = (toolCallId: string, commandLine: string) => ({
+        toolCallId,
+        kind: "execute" as const,
+        title: commandLine,
+        rawInput: { CommandLine: commandLine },
+      });
+      const login = command("call_login", "aws login --profile dev");
+      const tests = command("call_tests", "vp test run");
+      const agy = yield* openRunningCommand(
+        {},
+        {
+          profileDirectory: profile.dir,
+          initialToolCalls: [login, tests].map((tool) => ({
+            sessionUpdate: "tool_call",
+            ...tool,
+            status: "in_progress",
+          })),
+        },
+      );
+      const turn = yield* agy.thread.startTurn("log in and test");
+      yield* agy.awaitPromptSettled();
+      const loginTask = `${SESSION_ID}/task-2`;
+      const testsTask = `${SESSION_ID}/task-4`;
+      yield* profile.writeTranscript(
+        SESSION_ID,
+        [
+          [loginTask, login.title],
+          [testsTask, tests.title],
+        ].map(([taskId, commandLine], index) => ({
+          step_index: index * 2 + 2,
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: "2026-12-06T05:13:40Z",
+          content: `Tool is running as a background task with task id: ${taskId}\nTask Description: ${commandLine}\nTask logs are available at: file:///tmp/log`,
+        })),
+      );
+      const wait = (taskId: string, input: { awaited?: boolean; needsUserAction?: boolean }) =>
+        agy.harness.session.awaitBackgroundTasks!({
+          providerThread: agy.thread.currentProviderThread(),
+          taskIds: [taskId],
+          awaited: true,
+          ...input,
+        });
+      // Consecutive snapshots that list the same waits count once.
+      const waitsOnUser = () =>
+        agy.harness
+          .eventsOf("provider_thread.updated")
+          .map(({ providerThread }) =>
+            (providerThread.pendingBackgroundTasks ?? [])
+              .filter((task) => task.needsUserAction === true)
+              .map((task) => [task.taskId, task.description].join(": ")),
+          )
+          .filter((waits, index, all) => String(waits) !== String(all[index - 1]));
+      const loginWait = [`${login.toolCallId}: ${login.title}`];
+      const finish = (tool: typeof login) =>
+        agy
+          .send(u.cmdDone(tool))
+          .pipe(
+            Effect.andThen(
+              agy.harness.awaitEventOf(
+                "turn_item.updated",
+                (e) =>
+                  e.turnItem.nativeItemRef?.nativeId === tool.toolCallId &&
+                  e.turnItem.status === "completed",
+              ),
+            ),
+          );
+
+      yield* wait(loginTask, { needsUserAction: true });
+      yield* wait(testsTask, {});
+      yield* wait(loginTask, {});
+      yield* wait(loginTask, { needsUserAction: true });
+      yield* finish(tests);
+      assert.deepEqual(waitsOnUser(), [[], loginWait, [], loginWait]);
+      yield* finish(login);
+      assert.deepEqual(waitsOnUser(), [[], loginWait, [], loginWait, []]);
+
+      yield* agy.send(u.msg("Logged in and tested."));
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      assert.isEmpty(agy.thread.currentProviderThread().pendingBackgroundTasks ?? []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("drops a wait on the user when Stop interrupts the held turn", () =>
+    Effect.gen(function* () {
+      const agy = yield* openRunningCommand({});
+      const turn = yield* agy.thread.startTurn("log in");
+      yield* agy.awaitPromptSettled();
+      yield* agy.harness.session.awaitBackgroundTasks!({
+        providerThread: agy.thread.currentProviderThread(),
+        taskIds: [`${SESSION_ID}/task-2`],
+        awaited: true,
+        needsUserAction: true,
+      });
+      yield* agy.harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) => e.providerThread.pendingBackgroundTasks?.[0]?.needsUserAction === true,
+      );
+      yield* turn.interrupt();
+      assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+      assert.deepEqual(agy.thread.currentProviderThread().pendingBackgroundTasks, []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("steers a running prompt with the next one and leaves its work running", () =>
     Effect.gen(function* () {
       const agy = yield* openRunningCommand({}, { agentVersion: "1.5.11", holdsFirstPrompt: true });

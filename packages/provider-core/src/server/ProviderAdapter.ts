@@ -1001,9 +1001,10 @@ export interface ProviderAdapterSessionRuntime {
     readonly taskId: string;
   }) => Effect.Effect<void, ProviderAdapterError>;
   /**
-   * Marks or unmarks background tasks the agent will resume from, using the ids the agent saw.
-   * Ids not running on this provider thread come back unmatched and change nothing. Each mark
-   * replaces the last, so `needsUserAction` is set only while `awaited` is, and a plain mark clears it.
+   * Marks or unmarks background tasks the agent will resume from, using the ids the agent saw; ids
+   * not running here come back unmatched. Each mark replaces the last, so a plain one clears
+   * `needsUserAction`. A wait on the user shows during a live run, so the roster must list it as
+   * soon as it is marked and drop it when the task ends.
    */
   readonly awaitBackgroundTasks?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
@@ -1019,11 +1020,6 @@ export interface ProviderAdapterSessionRuntime {
     },
     ProviderAdapterError
   >;
-  /**
-   * Set when an awaited task holds the provider turn open, so the run stays active and the
-   * thread cannot leave Working. Marks with `needsUserAction` are then refused.
-   */
-  readonly holdsTurnForBackgroundWait?: true;
   readonly interruptTurn: (
     input: ProviderAdapterInterruptInput,
   ) => Effect.Effect<void, ProviderAdapterError>;

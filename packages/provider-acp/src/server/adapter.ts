@@ -842,6 +842,11 @@ export interface AcpAdapterFlavor {
    * through `ACP_OPEN_REPLY_QUIET_LIMIT` instead of closing early.
    */
   readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
+  /** The command lines behind background task ids that ACP tool calls do not carry. */
+  readonly backgroundTaskCommands?: (
+    sessionId: string,
+    taskIds: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlySet<string>>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
@@ -3540,6 +3545,31 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // Detached outliving commands that were still awaited when the turn settled post-reply,
         // each with the clock millis of its latest progress.
         const detachedAwaitedToolIds = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
+        // Awaited commands that only a person can end, until they end or are marked again.
+        const userActionToolCallIds = yield* Ref.make<ReadonlySet<string>>(new Set());
+        const unmarkUserAction = (toolCallIds: ReadonlyArray<string>) =>
+          Ref.update(userActionToolCallIds, (current) =>
+            toolCallIds.some((id) => current.has(id))
+              ? new Set([...current].filter((id) => !toolCallIds.includes(id)))
+              : current,
+          );
+        const toolIsLive = (tool: AcpToolCallState) => {
+          const status = toolStatus(tool.status);
+          return status === "pending" || status === "running";
+        };
+        const awaitedCommandTask = (
+          tool: AcpToolCallState,
+          needsUserAction: boolean,
+        ): OrchestrationV2PendingBackgroundTask => {
+          const description = tool.command?.trim() || tool.title?.trim() || undefined;
+          return {
+            taskId: tool.toolCallId,
+            kind: "command",
+            ...(description === undefined ? {} : { description }),
+            awaited: true,
+            ...(needsUserAction ? { needsUserAction: true } : {}),
+          };
+        };
         const isDetachableOpenPromptCommand = (tool: AcpToolCallState) =>
           toolStatus(tool.status) === "running" &&
           flavor.postSettleCommandHold?.isCommand(tool) === true;
@@ -3561,20 +3591,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ): Effect.fn.Return<ReadonlyArray<OrchestrationV2PendingBackgroundTask>> {
           const awaitedIds = yield* Ref.get(detachedAwaitedToolIds);
           if (awaitedIds.size === 0) return [];
+          const userActionIds = yield* Ref.get(userActionToolCallIds);
           const tasks: Array<OrchestrationV2PendingBackgroundTask> = [];
           const seen = new Set<string>();
           const appendIfRunning = (toolCallId: string, tool: AcpToolCallState | undefined) => {
-            if (seen.has(toolCallId) || tool === undefined) return;
-            const status = toolStatus(tool.status);
-            if (status !== "pending" && status !== "running") return;
+            if (seen.has(toolCallId) || tool === undefined || !toolIsLive(tool)) return;
             seen.add(toolCallId);
-            const description = tool.command?.trim() || tool.title?.trim() || undefined;
-            tasks.push({
-              taskId: toolCallId,
-              kind: "command",
-              ...(description === undefined ? {} : { description }),
-              awaited: true,
-            });
+            tasks.push(awaitedCommandTask(tool, userActionIds.has(toolCallId)));
           };
           if (activeContext !== undefined && activeContext.nativeThreadId === nativeThreadId) {
             for (const toolCallId of awaitedIds.keys()) {
@@ -3647,6 +3670,61 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             driver,
             providerThread: refreshed,
           });
+        });
+        /** Rewrites the listed roster outside a turn's own snapshots; both keep what is unchanged. */
+        const updateBackgroundRoster = Effect.fnUntraced(function* (
+          sessionId: string,
+          update: (
+            tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+            turnIsLive: boolean,
+          ) => ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+        ) {
+          const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId);
+          if (previous === undefined) return;
+          const active = yield* Ref.get(activeTurn);
+          const turnIsLive =
+            active !== null && !active.finalized && active.nativeThreadId === sessionId;
+          const listed = previous.pendingBackgroundTasks ?? [];
+          const pendingBackgroundTasks = update(listed, turnIsLive);
+          if (Equal.equals(listed, pendingBackgroundTasks)) return;
+          const refreshed: OrchestrationV2ProviderThread = {
+            ...previous,
+            // The settled turn's snapshot is still cached as active; no turn runs now.
+            ...(!turnIsLive && previous.status === "active" ? { status: "idle" as const } : {}),
+            pendingBackgroundTasks,
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(sessionId, refreshed),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread: refreshed,
+          });
+        });
+        /**
+         * The user's part is over. A live turn lists only waits on the user, so the task leaves; a
+         * settled one keeps it as a plain wait until the agent's own reply retires it.
+         */
+        const clearUserAction = Effect.fnUntraced(function* (
+          sessionId: string,
+          toolCallIds: ReadonlyArray<string>,
+          ended: boolean,
+        ) {
+          const marked = yield* Ref.get(userActionToolCallIds);
+          const cleared = new Set(toolCallIds.filter((id) => marked.has(id)));
+          if (cleared.size === 0) return;
+          yield* unmarkUserAction([...cleared]);
+          const awaitedIds = yield* Ref.get(detachedAwaitedToolIds);
+          yield* updateBackgroundRoster(sessionId, (tasks, turnIsLive) =>
+            tasks.flatMap((task) => {
+              if (!cleared.has(task.taskId)) return [task];
+              if (turnIsLive && (ended || !awaitedIds.has(task.taskId))) return [];
+              const { needsUserAction: _, needsUserActionAt: _at, ...plain } = task;
+              return [plain];
+            }),
+          );
         });
         const endedDetachedBackgroundCommandLimit = 16;
         const detachedBackgroundCommandTurn = (taskId: string) =>
@@ -3939,6 +4017,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(detachedUnawaitedTools, new Map());
               yield* Ref.set(detachedAwaitedToolIds, new Map());
+              yield* Ref.set(userActionToolCallIds, new Set());
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
               const carryover = yield* Ref.getAndSet(carryoverSubagents, null);
               if (carryover !== null) {
@@ -6902,6 +6981,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ? toolCall
               : { ...toolCall, backgroundCommandTaskId },
           );
+          const liveStatus = projectedStatus ?? toolStatus(toolCall.status);
+          if (liveStatus !== "pending" && liveStatus !== "running" && liveStatus !== "waiting") {
+            yield* clearUserAction(context.nativeThreadId, [toolCall.toolCallId], true);
+          }
           // A failure racing Stop needs the provider's cancellation signal before relabeling it.
           const previousStatus = previous === undefined ? undefined : toolStatus(previous.status);
           if (
@@ -10683,6 +10766,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 yield* Ref.set(runningBackgroundTaskIds, new Set());
                 yield* Ref.set(detachedBackgroundCommands, new Map());
                 yield* Ref.set(detachedUnawaitedTools, new Map());
+                yield* Ref.set(userActionToolCallIds, new Set());
                 yield* Ref.set(endedBackgroundTaskIds, new Set());
                 yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
                 yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
@@ -11354,6 +11438,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(detachedUnawaitedTools, new Map());
               yield* Ref.set(detachedAwaitedToolIds, new Map());
+              yield* Ref.set(userActionToolCallIds, new Set());
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
               const previousCarryover = yield* Ref.getAndSet(carryoverSubagents, null);
               if (previousCarryover !== null) {
@@ -11729,11 +11814,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               for (const toolCallId of released) next.delete(toolCallId);
               return next;
             });
+            yield* unmarkUserAction([...released]);
             yield* Effect.logWarning("orchestration-v2.acp-detached-awaited-command-released", {
               driver,
               toolCallIds: [...released],
             });
-            const active = yield* Ref.get(activeTurn);
             const owners = yield* Ref.get(detachedUnawaitedTools);
             const nativeThreadIds = new Set(
               [...released].flatMap((toolCallId) => {
@@ -11742,37 +11827,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }),
             );
             for (const nativeThreadId of nativeThreadIds) {
-              // A running turn on this thread lists what is still awaited when it finalizes.
-              if (
-                active !== null &&
-                !active.finalized &&
-                active.nativeThreadId === nativeThreadId
-              ) {
-                continue;
-              }
-              const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(
-                nativeThreadId,
+              yield* updateBackgroundRoster(nativeThreadId, (tasks) =>
+                tasks.filter((task) => !released.has(task.taskId)),
               );
-              const listed = previous?.pendingBackgroundTasks ?? [];
-              const pendingBackgroundTasks = listed.filter((task) => !released.has(task.taskId));
-              if (previous === undefined || pendingBackgroundTasks.length === listed.length) {
-                continue;
-              }
-              const refreshed: OrchestrationV2ProviderThread = {
-                ...previous,
-                // The settled turn's snapshot is still cached as active; no turn runs now.
-                ...(previous.status === "active" ? { status: "idle" as const } : {}),
-                pendingBackgroundTasks,
-                updatedAt: yield* DateTime.now,
-              };
-              yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                new Map(current).set(nativeThreadId, refreshed),
-              );
-              yield* emitProviderEvent({
-                type: "provider_thread.updated",
-                driver,
-                providerThread: refreshed,
-              });
             }
           }
         });
@@ -13028,14 +13085,21 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               (yield* readCapabilities).turns.supportsNativeGoals === true
                 ? parseGoalCommand(turnInput.message)
                 : null;
-            const runningAwaitedTaskIds = new Set(
-              (yield* pendingDetachedAwaitedTasks(requestedSessionId)).map((task) => task.taskId),
+            const runningAwaitedTasks = new Map(
+              (yield* pendingDetachedAwaitedTasks(requestedSessionId)).map((task) => [
+                task.taskId,
+                task,
+              ]),
             );
             const knownPendingBackgroundTasks = (
               turnInput.providerThread.pendingBackgroundTasks ??
               (yield* Ref.get(providerThreadByNativeSessionId)).get(requestedSessionId)
                 ?.pendingBackgroundTasks
-            )?.filter((task) => task.awaited !== true || runningAwaitedTaskIds.has(task.taskId));
+            )?.flatMap((task) => {
+              if (task.awaited !== true) return [task];
+              const running = runningAwaitedTasks.get(task.taskId);
+              return running === undefined ? [] : [running];
+            });
             const activeProviderThread: OrchestrationV2ProviderThread = {
               ...turnInput.providerThread,
               providerSessionId: input.providerSessionId,
@@ -13999,47 +14063,93 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ),
           ),
           // The held turn already waits on these commands; their tool calls carry no task id,
-          // so any id matches while one runs on this thread.
+          // so any id matches while one runs on this thread. A wait on the user names its command
+          // when the agent's records do, so another command's end cannot be taken for the user's.
           ...(flavor.toolOutlivesPrompt === undefined
             ? {}
             : {
-                holdsTurnForBackgroundWait: true as const,
                 awaitBackgroundTasks: Effect.fn("AcpAdapter.awaitBackgroundTasks")(function* ({
                   providerThread,
                   taskIds,
                   awaited,
+                  needsUserAction,
                 }) {
                   const outlives = flavor.toolOutlivesPrompt;
+                  const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
+                  const taskCommands =
+                    nativeThreadId != null
+                      ? yield* (
+                          flavor.backgroundTaskCommands?.(nativeThreadId, taskIds) ??
+                          Effect.succeed(new Set<string>())
+                        )
+                      : new Set<string>();
                   const context = yield* Ref.get(activeTurn);
                   if (
                     outlives === undefined ||
                     !defersFinalizeForBackgroundWork ||
                     context === null ||
                     context.finalized ||
-                    context.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
+                    context.nativeThreadId !== nativeThreadId
                   ) {
                     return { matched: [] };
                   }
+                  const matched = [...new Set(taskIds)];
+                  // Commands an earlier turn left behind; this turn can still change their wait.
+                  const earlier = (yield* pendingDetachedAwaitedTasks(nativeThreadId)).filter(
+                    (task) => !context.tools.has(task.taskId),
+                  );
                   const runningOutliving = [...context.tools.values()].filter(
                     (tool) => toolStatus(tool.status) === "running" && outlives(tool),
                   );
-                  if (awaited) {
-                    if (runningOutliving.length === 0) return { matched: [] };
-                    for (const tool of runningOutliving) {
-                      context.unawaitedToolCallIds.delete(tool.toolCallId);
-                    }
-                    return { matched: [...new Set(taskIds)] };
-                  }
-                  const held = runningOutliving.filter(
-                    (tool) => !context.unawaitedToolCallIds.has(tool.toolCallId),
+                  const current = runningOutliving.map((tool) => awaitedCommandTask(tool, false));
+                  const named = [...current, ...earlier].filter(
+                    (task) =>
+                      taskIds.includes(task.taskId) ||
+                      (task.description !== undefined && taskCommands.has(task.description)),
                   );
-                  if (held.length === 0) return { matched: [] };
+                  const targets = named.length > 0 ? named : current.length > 0 ? current : earlier;
+                  const targetIds = new Set(targets.map((task) => task.taskId));
+                  if (awaited) {
+                    if (targets.length === 0) return { matched: [] };
+                    for (const toolCallId of targetIds) {
+                      context.unawaitedToolCallIds.delete(toolCallId);
+                    }
+                    if (needsUserAction !== true) {
+                      yield* clearUserAction(nativeThreadId, [...targetIds], false);
+                      return { matched };
+                    }
+                    yield* Ref.update(
+                      userActionToolCallIds,
+                      (marked) => new Set([...marked, ...targetIds]),
+                    );
+                    yield* updateBackgroundRoster(nativeThreadId, (tasks) => [
+                      ...tasks.filter((task) => !targetIds.has(task.taskId)),
+                      ...targets.map((task) => ({ ...task, needsUserAction: true as const })),
+                    ]);
+                    return { matched };
+                  }
+                  const releasedEarlier = earlier.filter((task) => targetIds.has(task.taskId));
+                  const held = runningOutliving.filter(
+                    (tool) =>
+                      targetIds.has(tool.toolCallId) &&
+                      !context.unawaitedToolCallIds.has(tool.toolCallId),
+                  );
+                  if (held.length === 0 && releasedEarlier.length === 0) return { matched: [] };
+                  yield* Ref.update(
+                    detachedAwaitedToolIds,
+                    (awaitedIds) => new Map([...awaitedIds].filter(([id]) => !targetIds.has(id))),
+                  );
+                  yield* unmarkUserAction([...targetIds]);
+                  yield* updateBackgroundRoster(nativeThreadId, (tasks) =>
+                    tasks.filter((task) => !targetIds.has(task.taskId)),
+                  );
+                  if (held.length === 0) return { matched };
                   for (const tool of held) {
                     context.unawaitedToolCallIds.add(tool.toolCallId);
                   }
                   yield* rearmDeferredFinalize(context);
                   yield* scheduleUnsettledReplyVerification(context);
-                  return { matched: [...new Set(taskIds)] };
+                  return { matched };
                 }),
               }),
           interruptTurn: Effect.fn("AcpAdapter.interruptTurn")(

@@ -2206,6 +2206,49 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
   }).pipe(Effect.orElseSucceed(() => []));
 });
 
+/** The transcript's bounded tail. A missing or unverifiable one has no bytes and no steps. */
+async function readTranscriptTail(
+  profileRoot: string,
+  conversationId: string,
+): Promise<{ readonly bytes: number; readonly steps: ReadonlyArray<TranscriptStep> } | undefined> {
+  const transcript = await antigravityManagedPath(
+    profileRoot,
+    ["antigravity-acp", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"],
+    "file",
+  );
+  if (transcript === undefined) return { bytes: 0, steps: [] };
+  const handle = await NodeFSP.open(
+    transcript.path,
+    NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return undefined;
+    if (stat.size === 0) return { bytes: 0, steps: [] };
+    const tailStart = Math.max(0, stat.size - TRANSCRIPT_BYTE_CAP);
+    const readStart = Math.max(0, tailStart - 1);
+    const buffer = Buffer.alloc(stat.size - readStart);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, readStart);
+    const bytes = buffer.subarray(0, bytesRead);
+    let lineStart = 0;
+    if (tailStart > 0) {
+      const newline = bytes.indexOf(0x0a);
+      if (newline === -1) return { bytes: stat.size, steps: [] };
+      lineStart = newline + 1;
+    }
+    const steps = bytes
+      .toString("utf8", lineStart)
+      .split("\n")
+      .flatMap((line) => {
+        const decoded = decodeTranscriptLine(line);
+        return Option.isSome(decoded) ? [decoded.value] : [];
+      });
+    return { bytes: stat.size, steps };
+  } finally {
+    await handle.close();
+  }
+}
+
 interface WorkerTranscriptProgress {
   readonly bytes: number;
   readonly lastStepIndex: number;
@@ -2221,87 +2264,83 @@ async function readWorkerTranscriptProgress(
   conversationId: string,
   agentStartedAt: number,
 ): Promise<WorkerTranscriptProgress | undefined> {
-  const empty = {
-    lastStepIndex: -1,
-    hasOpenToolCall: false,
-    hasRunningCommand: false,
-    hasUntimedRunningCommand: false,
-  };
-  const transcript = await antigravityManagedPath(
-    profileRoot,
-    ["antigravity-acp", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"],
-    "file",
-  );
-  // A missing or unverifiable transcript gives a constant token, which never extends the deadline.
-  if (transcript === undefined) return { bytes: 0, ...empty };
-  const handle = await NodeFSP.open(
-    transcript.path,
-    NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) return undefined;
-    if (stat.size === 0) return { bytes: 0, ...empty };
-    const tailStart = Math.max(0, stat.size - TRANSCRIPT_BYTE_CAP);
-    const readStart = Math.max(0, tailStart - 1);
-    const buffer = Buffer.alloc(stat.size - readStart);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, readStart);
-    const bytes = buffer.subarray(0, bytesRead);
-    let lineStart = 0;
-    if (tailStart > 0) {
-      const newline = bytes.indexOf(0x0a);
-      if (newline === -1) {
-        return { bytes: stat.size, ...empty };
-      }
-      lineStart = newline + 1;
+  // Without steps the token is constant, which never extends the deadline.
+  const transcript = await readTranscriptTail(profileRoot, conversationId);
+  if (transcript === undefined) return undefined;
+  const { bytes, steps } = transcript;
+  const lastStepIndex = steps.at(-1)?.step_index ?? -1;
+  const resultSteps: Array<TranscriptStep> = [];
+  let planner: TranscriptStep | undefined;
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]!;
+    if (step.type === "CHECKPOINT") continue;
+    if (!NON_TOOL_RESULT_STEP_TYPES.has(step.type)) {
+      resultSteps.unshift(step);
+      continue;
     }
-    const steps = bytes
-      .toString("utf8", lineStart)
-      .split("\n")
-      .flatMap((line) => {
-        const decoded = decodeTranscriptLine(line);
-        return Option.isSome(decoded) ? [decoded.value] : [];
-      });
-    const lastStepIndex = steps.at(-1)?.step_index ?? -1;
-    const resultSteps: Array<TranscriptStep> = [];
-    let planner: TranscriptStep | undefined;
-    for (let index = steps.length - 1; index >= 0; index -= 1) {
-      const step = steps[index]!;
-      if (step.type === "CHECKPOINT") continue;
-      if (!NON_TOOL_RESULT_STEP_TYPES.has(step.type)) {
-        resultSteps.unshift(step);
-        continue;
-      }
-      if (step.type === "PLANNER_RESPONSE") planner = step;
-      break;
-    }
-    // Results pair 1-to-1 with the planner's calls in order. `swarm_wait` waits on peers and
-    // holds nothing. Without its planner in the tail a result's call is unknown. A call planned
-    // before the current agent process started died with it; an untimed one only counts as progress.
-    const calls = planner?.tool_calls ?? [];
-    const current = planner !== undefined && recordedSince(planner, agentStartedAt);
-    const hasOpenToolCall =
-      current &&
-      calls.some((call, callIndex) => {
-        if (call.name === "swarm_wait") return false;
-        const result = resultSteps[callIndex];
-        return result === undefined || isRunningStep(result);
-      });
-    const runsCommand = calls.some((call, callIndex) => {
-      const result = resultSteps[callIndex];
-      return call.name === "run_command" && result !== undefined && isRunningStep(result);
-    });
-    return {
-      bytes: stat.size,
-      lastStepIndex,
-      hasOpenToolCall,
-      hasRunningCommand: (current && runsCommand) || hasLiveBackgroundTask(steps, agentStartedAt),
-      hasUntimedRunningCommand: runsCommand && planner?.created_at === undefined,
-    };
-  } finally {
-    await handle.close();
+    if (step.type === "PLANNER_RESPONSE") planner = step;
+    break;
   }
+  // Results pair 1-to-1 with the planner's calls in order. `swarm_wait` waits on peers and
+  // holds nothing. Without its planner in the tail a result's call is unknown. A call planned
+  // before the current agent process started died with it; an untimed one only counts as progress.
+  const calls = planner?.tool_calls ?? [];
+  const current = planner !== undefined && recordedSince(planner, agentStartedAt);
+  const hasOpenToolCall =
+    current &&
+    calls.some((call, callIndex) => {
+      if (call.name === "swarm_wait") return false;
+      const result = resultSteps[callIndex];
+      return result === undefined || isRunningStep(result);
+    });
+  const runsCommand = calls.some((call, callIndex) => {
+    const result = resultSteps[callIndex];
+    return call.name === "run_command" && result !== undefined && isRunningStep(result);
+  });
+  return {
+    bytes,
+    lastStepIndex,
+    hasOpenToolCall,
+    hasRunningCommand: (current && runsCommand) || hasLiveBackgroundTask(steps, agentStartedAt),
+    hasUntimedRunningCommand: runsCommand && planner?.created_at === undefined,
+  };
 }
+
+/** The command lines agy recorded for these background task ids. Unknown ids add nothing. */
+export const readAntigravityBackgroundTaskCommands = Effect.fn(
+  "readAntigravityBackgroundTaskCommands",
+)(function* (input: {
+  readonly profileDirectory: string;
+  readonly sessionId: string;
+  readonly taskIds: ReadonlyArray<string>;
+}) {
+  const none: ReadonlySet<string> = new Set();
+  if (!NATIVE_ID.test(input.sessionId)) return none;
+  const read = async (): Promise<ReadonlySet<string>> => {
+    const profileRoot = await antigravityProfileRoot(input.profileDirectory);
+    if (profileRoot === undefined) return none;
+    const transcript = await readTranscriptTail(profileRoot, input.sessionId);
+    return new Set(
+      transcript?.steps.flatMap(({ content }) => {
+        const taskId =
+          content === undefined ? undefined : BACKGROUND_TASK_STARTED.exec(content)?.[1];
+        if (content === undefined || taskId === undefined || !input.taskIds.includes(taskId)) {
+          return [];
+        }
+        // The command can span lines, so it ends only where agy's next field starts.
+        const command = content
+          .split("\nTask Description: ")[1]
+          ?.split("\nTask logs are available at: ")[0]
+          ?.trim();
+        return command ? [command] : [];
+      }),
+    );
+  };
+  return yield* Effect.tryPromise({
+    try: read,
+    catch: (cause) => new AntigravityChildWorkReadError({ cause }),
+  }).pipe(Effect.orElseSucceed(() => none));
+});
 
 /**
  * Native swarm work the watchdog cannot see over ACP. A worker the roster marks working counts by
