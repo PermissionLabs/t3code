@@ -296,11 +296,13 @@ export function delegatedChildIsWorking(thread: OrchestrationV2ThreadShell): boo
 }
 
 // Only work the agent waits on holds it: commands and monitors it left running
-// unmarked, such as a dev server, present the run's own status. The
-// server suppresses the roster while an interruptible activity run exists, so a
-// remaining roster is stronger than checkpoint-oriented waiting.
+// unmarked, such as a dev server, present the run's own status. A live or queued
+// run lists only waits on the user, which never park it; without one, the roster is
+// stronger than checkpoint-oriented waiting.
 export function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary | null {
   const parkAtIdle =
+    thread.activeRunId === null &&
+    thread.status !== "queued" &&
     backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) &&
     thread.status !== "failed";
   // A provider-native subagent's work has no run; the server reports it as activity alone.

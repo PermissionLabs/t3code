@@ -569,6 +569,22 @@ describe("v2 thread shell lists", () => {
     // No question to answer, so the list says it needs you rather than asking for input.
     expect(resolveThreadListStatus(login)).toBe("action");
 
+    // The turn that started the wait can still run, and a message can queue behind it.
+    for (const status of ["running", "queued"] as const) {
+      const live = presentThreadShell(environmentId, {
+        ...v2ThreadShell,
+        status,
+        latestRunId: RunId.make("live-run"),
+        activeRunId: status === "running" ? RunId.make("live-run") : null,
+        activityRunStatus: status === "running" ? status : null,
+        pendingBackgroundTasks: [
+          { taskId: "login", kind: "command", awaited: true, needsUserAction: true },
+        ],
+      });
+      expect(resolveThreadListStatus(live)).toBe("action");
+      expect(live.runtime?.status).toBe(status);
+    }
+
     // A snoozed wait stays snoozed after an unrelated run ends; only a fresh mark wakes it,
     // even behind an older open question.
     const now = "2026-12-07T12:00:00.000Z";

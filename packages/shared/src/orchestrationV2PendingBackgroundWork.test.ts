@@ -85,6 +85,43 @@ describe("derivePendingBackgroundWork", () => {
     expect(tasks).toEqual([]);
   });
 
+  it.each(["queued", "preparing", "starting", "running"] as const)(
+    "lists only the active provider thread's waits on the user while a run is %s",
+    (status) => {
+      const login = {
+        taskId: "login",
+        kind: "command",
+        awaited: true,
+        needsUserAction: true,
+      } as const;
+      const run = { id: "run-2" as never, ordinal: 2, status };
+      const tasksWith = (...pendingBackgroundTasks: ReadonlyArray<typeof login>) =>
+        derivePendingBackgroundWork({
+          latestRun: run,
+          runs: [run],
+          activeProviderThreadId: "pt-active",
+          providerThreads: [
+            {
+              id: ProviderThreadId.make("pt-active"),
+              pendingBackgroundTasks: [
+                { taskId: "tests", kind: "command", awaited: true },
+                { taskId: "dev", kind: "command" },
+                ...pendingBackgroundTasks,
+              ],
+            },
+            {
+              id: ProviderThreadId.make("pt-replaced"),
+              pendingBackgroundTasks: [{ ...login, taskId: "stale-login" }],
+            },
+          ],
+          turnItems: [{ id: "item-1", type: "command_execution", status: "running", title: null }],
+          pullRequests: [],
+        });
+      expect(tasksWith(login)).toEqual([login]);
+      expect(tasksWith()).toEqual([]);
+    },
+  );
+
   it("does not keep a settled parent waiting for an idle child", () => {
     expect(
       derivePendingBackgroundWork({

@@ -287,33 +287,10 @@ export function pendingBackgroundTurnItems<Item extends PendingBackgroundWorkTur
   );
 }
 
-export function derivePendingBackgroundWork(input: {
-  readonly latestRun: PendingBackgroundWorkRun | null | undefined;
+function rosterTasksByTaskId(input: {
   readonly providerThreads: ReadonlyArray<PendingBackgroundWorkProviderThread>;
-  readonly turnItems: ReadonlyArray<PendingBackgroundWorkTurnItem>;
   readonly activeProviderThreadId?: string | null;
-  readonly hasActiveRun?: boolean;
-  /** Excludes rolled-back runs; optional only when the caller already filtered them, as SQL shell reads do. */
-  readonly runs?: ReadonlyArray<PendingBackgroundWorkRun>;
-  readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
-}): ReadonlyArray<PendingBackgroundWorkTask> {
-  const hasActiveRun =
-    input.hasActiveRun ??
-    input.runs?.some(
-      (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
-    ) ??
-    false;
-  if (hasActiveRun) {
-    return [];
-  }
-  // A rewind leaves the thread's pull request watches in place.
-  if (input.latestRun == null || input.latestRun.status === "rolled_back") {
-    return pullRequestWatchTasks(input.pullRequests);
-  }
-  if (!isLatestRunSettledForBackgroundWait(input.latestRun)) {
-    return [];
-  }
-
+}): Map<string, PendingBackgroundWorkTask> {
   const byTaskId = new Map<string, PendingBackgroundWorkTask>();
 
   const providerThreads =
@@ -337,7 +314,44 @@ export function derivePendingBackgroundWork(input: {
       });
     }
   }
+  return byTaskId;
+}
 
+function userActionRosterTasks(
+  input: Parameters<typeof rosterTasksByTaskId>[0],
+): ReadonlyArray<PendingBackgroundWorkTask> {
+  return [...rosterTasksByTaskId(input).values()].filter((task) => task.needsUserAction === true);
+}
+
+export function derivePendingBackgroundWork(input: {
+  readonly latestRun: PendingBackgroundWorkRun | null | undefined;
+  readonly providerThreads: ReadonlyArray<PendingBackgroundWorkProviderThread>;
+  readonly turnItems: ReadonlyArray<PendingBackgroundWorkTurnItem>;
+  readonly activeProviderThreadId?: string | null;
+  readonly hasActiveRun?: boolean;
+  /** Excludes rolled-back runs; optional only when the caller already filtered them, as SQL shell reads do. */
+  readonly runs?: ReadonlyArray<PendingBackgroundWorkRun>;
+  readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
+}): ReadonlyArray<PendingBackgroundWorkTask> {
+  const hasActiveRun =
+    input.hasActiveRun ??
+    input.runs?.some(
+      (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
+    ) ??
+    false;
+  // A live turn owns its other work, but it cannot do the user's part, so a wait on the user shows.
+  if (hasActiveRun) {
+    return userActionRosterTasks(input);
+  }
+  // A rewind leaves the thread's pull request watches in place.
+  if (input.latestRun == null || input.latestRun.status === "rolled_back") {
+    return pullRequestWatchTasks(input.pullRequests);
+  }
+  if (!isLatestRunSettledForBackgroundWait(input.latestRun)) {
+    return userActionRosterTasks(input);
+  }
+
+  const byTaskId = rosterTasksByTaskId(input);
   const remoteChildKeyByTaskId = new Map<string, string>();
   for (const item of pendingBackgroundTurnItems(input)) {
     const taskId = nativeTaskIdFromTurnItem(item);

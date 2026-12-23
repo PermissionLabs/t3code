@@ -576,6 +576,30 @@ describe("deriveThreadPendingBackgroundTasks", () => {
     ).toEqual([{ taskId: "child-session-1", kind: "subagent", providerInstanceId }]);
   });
 
+  it("lists a wait on the user that the live run started, and keeps that run running", () => {
+    const login = { taskId: "login", kind: "command", awaited: true, needsUserAction: true };
+    const detail = projection({
+      runs: [runOf(1, "completed"), { ...runOf(2, "running"), requestedAt: now, startedAt: now }],
+      providerThreads: [
+        {
+          id: "provider-thread-1",
+          providerInstanceId,
+          pendingBackgroundTasks: [login, { taskId: "tests", kind: "command", awaited: true }],
+        },
+      ],
+      turnItems: [
+        itemOf(1, "command_execution", "dev", "vp run dev"),
+        itemOf(2, "command_execution", "login", "aws login"),
+        itemOf(2, "command_execution", "tests", "vp test"),
+      ],
+    });
+    expect(deriveThreadPendingBackgroundTasks(detail).map((task) => task.taskId)).toEqual([
+      "login",
+      "dev",
+    ]);
+    expect(deriveThreadRuntime(detail)).toMatchObject({ status: "running", activeRunId: "run-2" });
+  });
+
   it("keeps an earlier run's roster-only monitor while a follow-up run executes", () => {
     // Claude completes the Monitor launch row on success; only the roster tracks the task.
     expect(

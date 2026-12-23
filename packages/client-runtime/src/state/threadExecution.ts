@@ -532,20 +532,24 @@ export function deriveThreadStructureRuntime(
   const liveActivityRun = latestMatchingRun(projection, (run) =>
     ACTIVITY_RUN_STATUSES.has(run.status),
   );
-  const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(
-    derivePendingBackgroundWork({
-      latestRun: latestRunProjection,
-      providerThreads: projection.providerThreads,
-      turnItems: projection.turnItems,
-      activeProviderThreadId: projection.thread.activeProviderThreadId,
-      runs: projection.runs,
-      pullRequests: projection.thread.pullRequests,
-    }),
-  );
-  // A pull request watch can hold a thread that never ran.
-  if (latestRunProjection === null && !backgroundWorkHoldsRun) return null;
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
+  // A live or queued run lists only waits on the user, which never park it.
+  const backgroundWorkHoldsRun =
+    activeRunId === null &&
+    latestRunProjection?.status !== "queued" &&
+    backgroundWorkHoldsCompletion(
+      derivePendingBackgroundWork({
+        latestRun: latestRunProjection,
+        providerThreads: projection.providerThreads,
+        turnItems: projection.turnItems,
+        activeProviderThreadId: projection.thread.activeProviderThreadId,
+        runs: projection.runs,
+        pullRequests: projection.thread.pullRequests,
+      }),
+    );
+  // A pull request watch can hold a thread that never ran.
+  if (latestRunProjection === null && !backgroundWorkHoldsRun) return null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
   const activityStatus = (liveActivityRun ?? latestRunProjection)?.status ?? "idle";
   return {
@@ -904,20 +908,19 @@ export function isBackgroundWorkStopPending(
 const LIVE_RUN_STATUSES = new Set(["queued", "preparing", "starting", "running"]);
 
 /**
- * Background work the provider still runs after an earlier run ended. It
- * stays listed while a later run is live; that live run's own items are its
- * foreground work, so they never count as background. The provider roster is
- * not run-tied, so it drops entries naming a live run's item by native id.
+ * Background work the provider still runs after an earlier run ended, also while a later run is
+ * live. A live run's own items are its foreground work, so roster entries naming them drop out,
+ * except a wait on the user, which shows whichever run started it.
  */
 export function deriveThreadPendingBackgroundTasks(
   projection: ThreadStructure | null,
   shell: Pick<EnvironmentThreadShell, "pendingBackgroundTasks" | "runtime"> | null = null,
 ) {
-  // The shell tracks work outside the history window but suppresses the roster during a live run.
+  // The shell tracks work outside the history window but lists only waits on the user in a live run.
   if (shell !== null && shell.runtime?.activeRunId == null && shell.runtime?.status !== "queued") {
     return shell.pendingBackgroundTasks;
   }
-  if (projection === null) return [];
+  if (projection === null) return shell?.pendingBackgroundTasks ?? [];
   const sessionError =
     projection.providerSessions.findLast(
       (session) => session.providerInstanceId === projection.thread.providerInstanceId,
@@ -933,7 +936,7 @@ export function deriveThreadPendingBackgroundTasks(
   const latestRun =
     usageLimitRunPresentedAsLatest(projection.runs, projection.turnItems, sessionError) ??
     latestUnheldRun(projection.runs.filter((run) => !liveRunIds.has(run.id)));
-  return derivePendingBackgroundWork({
+  const earlierWork = derivePendingBackgroundWork({
     latestRun,
     providerThreads: projection.providerThreads.map((thread) => ({
       ...thread,
@@ -949,6 +952,16 @@ export function deriveThreadPendingBackgroundTasks(
     runs: projection.runs,
     pullRequests: projection.thread.pullRequests,
   });
+  if (liveRunIds.size === 0) return earlierWork;
+  const listed = new Set(earlierWork.map((task) => task.taskId));
+  const waitsOnUser = derivePendingBackgroundWork({
+    latestRun,
+    providerThreads: projection.providerThreads,
+    turnItems: [],
+    activeProviderThreadId: projection.thread.activeProviderThreadId,
+    hasActiveRun: true,
+  }).filter((task) => !listed.has(task.taskId));
+  return waitsOnUser.length === 0 ? earlierWork : [...waitsOnUser, ...earlierWork];
 }
 
 export function presentPendingBackgroundWork(

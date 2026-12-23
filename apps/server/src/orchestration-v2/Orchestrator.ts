@@ -16153,7 +16153,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .map((attempt) => attempt.id),
       ],
     });
+    // A live run lists only waits on the user, which its own turn already covers.
     const hasBackgroundWork =
+      run.status !== "preparing" &&
+      run.status !== "starting" &&
+      run.status !== "running" &&
       run?.id === projection.runs.findLast((candidate) => candidate.status !== "queued")?.id &&
       derivePendingBackgroundWork({
         latestRun: run,

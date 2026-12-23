@@ -606,6 +606,30 @@ describe("unseen completion with background work", () => {
   });
 });
 
+describe("live run that waits on the user", () => {
+  it("leaves Working for Needs you until the wait ends", () => {
+    const live = (
+      pendingBackgroundTasks: Parameters<typeof presentThreadShell>[1]["pendingBackgroundTasks"],
+    ) =>
+      presentThreadShell(localEnvironmentId, {
+        ...makeThreadFixture().source,
+        latestRunId: RunId.make("run-live"),
+        activeRunId: RunId.make("run-live"),
+        activityRunStatus: "running",
+        status: "running",
+        pendingBackgroundTasks,
+      });
+    const waiting = live([
+      { taskId: "login", kind: "command", awaited: true, needsUserAction: true },
+    ]);
+    expect(resolveThreadStatusPill({ thread: waiting })).toMatchObject({ label: "Needs you" });
+    expect(isSidebarThreadWorking(waiting)).toBe(false);
+    const done = live([]);
+    expect(resolveThreadStatusPill({ thread: done })).toMatchObject({ label: "Working" });
+    expect(isSidebarThreadWorking(done)).toBe(true);
+  });
+});
+
 describe("Working shelf (beta)", () => {
   const runtime = {
     status: "running" as const,

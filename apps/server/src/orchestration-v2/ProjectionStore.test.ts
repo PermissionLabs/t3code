@@ -15,6 +15,7 @@ import {
   type ModelSelection,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShellSnapshot,
@@ -12754,6 +12755,79 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* projectionStore.apply(forkEvent);
         yield* assertHistory();
       }
+    }),
+  );
+
+  it.effect("lists a wait on the user from its mark until it ends, across live runs", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:live-user-wait");
+      const providerThreadId = ProviderThreadId.make("provider-thread:live-user-wait");
+      const at = DateTime.makeUnsafe("2026-12-24T12:00:00.000Z");
+      let events = 0;
+      const eventId = () => `event:live-user-wait:${++events}`;
+      const applyRun = (ordinal: number, status: "queued" | "running" | "completed") =>
+        store.apply(
+          runEvent(
+            eventId(),
+            "run.updated",
+            makeRun(threadId, RunId.make(`run:live-user-wait:${ordinal}`), at, {
+              ordinal,
+              providerThreadId,
+              status,
+            }),
+          ),
+        );
+      const applyRoster = (
+        pendingBackgroundTasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+      ) =>
+        store.apply(
+          providerThreadUpdatedEvent(
+            eventId(),
+            makeProviderThread(threadId, providerThreadId, at, { pendingBackgroundTasks }),
+          ),
+        );
+      // The stored shell and the one built from the whole projection must agree.
+      const listed = Effect.gen(function* () {
+        const taskIds = (
+          shell: ReturnType<typeof ProjectionStore.threadShellFromProjection> | null,
+        ) => (shell?.pendingBackgroundTasks ?? []).map((task) => task.taskId);
+        const stored = taskIds(yield* store.getThreadShell(threadId));
+        assert.deepEqual(
+          taskIds(
+            ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+          ),
+          stored,
+        );
+        return stored;
+      });
+      const tests = { taskId: "tests", kind: "command", awaited: true } as const;
+      const login = {
+        taskId: "login",
+        kind: "command",
+        awaited: true,
+        needsUserAction: true,
+      } as const;
+
+      yield* store.apply(
+        threadCreatedEvent(
+          eventId(),
+          makeThread(threadId, at, { activeProviderThreadId: providerThreadId }),
+        ),
+      );
+      yield* applyRun(1, "running");
+      yield* applyRoster([tests]);
+      assert.deepEqual(yield* listed, []);
+      yield* applyRoster([tests, login]);
+      assert.deepEqual(yield* listed, ["login"]);
+      yield* applyRun(1, "completed");
+      assert.deepEqual(yield* listed, ["tests", "login"]);
+      yield* applyRun(2, "queued");
+      assert.deepEqual(yield* listed, ["login"]);
+      yield* applyRun(2, "running");
+      assert.deepEqual(yield* listed, ["login"]);
+      yield* applyRoster([tests]);
+      assert.deepEqual(yield* listed, []);
     }),
   );
 
