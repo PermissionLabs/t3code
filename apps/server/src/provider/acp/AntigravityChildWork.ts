@@ -1485,9 +1485,13 @@ const BACKGROUND_TASK_CANCELLED =
 const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS"]);
 const isRunningStep = (step: TranscriptStep) =>
   RUNNING_STEP_STATUSES.has(step.status?.trim().toUpperCase() ?? "");
-const recordedSince = (step: TranscriptStep, agentStartedAt: number) => {
+const stepRecordedAt = (step: TranscriptStep) => {
   const createdAt = parseTranscriptTimestamp(step.created_at);
-  return createdAt !== undefined && DateTime.toEpochMillis(createdAt) >= agentStartedAt;
+  return createdAt === undefined ? undefined : DateTime.toEpochMillis(createdAt);
+};
+const recordedSince = (step: TranscriptStep, agentStartedAt: number) => {
+  const recordedAt = stepRecordedAt(step);
+  return recordedAt !== undefined && recordedAt >= agentStartedAt;
 };
 
 /**
@@ -1515,10 +1519,10 @@ function finishedBackgroundTask(content: string) {
  * agy returns a backgrounded command to the model as a `RUNNING` step that names a task id,
  * and never rewrites that step. The end arrives later as a system finish notice or as the result
  * of a `manage_task` cancel call. A task announced before `agentStartedAt` belonged to an earlier
- * agent process and died with it. `live` holds each task's announcement.
+ * agent process and died with it. `live` holds each task's announcement and when it was recorded.
  */
 function readBackgroundTasks(steps: ReadonlyArray<TranscriptStep>, agentStartedAt: number) {
-  const live = new Map<string, string>();
+  const live = new Map<string, { readonly content: string; readonly recordedAt: number }>();
   const ended = new Set<string>();
   const end = (taskId: string) => {
     live.delete(taskId);
@@ -1552,8 +1556,12 @@ function readBackgroundTasks(steps: ReadonlyArray<TranscriptStep>, agentStartedA
     if (!isRunningStep(step)) continue;
     const taskId = BACKGROUND_TASK_STARTED.exec(content)?.[1];
     if (taskId === undefined) continue;
-    if (recordedSince(step, agentStartedAt)) live.set(taskId, content);
-    else ended.add(taskId);
+    const recordedAt = stepRecordedAt(step);
+    if (recordedAt !== undefined && recordedAt >= agentStartedAt) {
+      live.set(taskId, { content, recordedAt });
+    } else {
+      ended.add(taskId);
+    }
   }
   return { live, ended };
 }
@@ -2378,9 +2386,9 @@ export const readAntigravityBackgroundTaskCommands = Effect.fn(
       [...taskIds].flatMap((taskId) => {
         const toolCallId = toolCallIds.get(taskId);
         // The command can span lines, so it ends only where agy's next field starts.
-        const command = live
-          .get(taskId)
-          ?.split("\nTask Description: ")[1]
+        const announced = live.get(taskId);
+        const command = announced?.content
+          .split("\nTask Description: ")[1]
           ?.split("\nTask logs are available at: ")[0]
           ?.trim();
         return toolCallId === undefined && !command
@@ -2392,6 +2400,7 @@ export const readAntigravityBackgroundTaskCommands = Effect.fn(
                   ...(toolCallId === undefined ? {} : { toolCallId }),
                   // T3 has the call's command from the bounded tool payload.
                   ...(command ? { command: boundAntigravityToolText(command) } : {}),
+                  ...(announced === undefined ? {} : { recordedAt: announced.recordedAt }),
                 },
               ] as const,
             ];
@@ -2403,6 +2412,28 @@ export const readAntigravityBackgroundTaskCommands = Effect.fn(
     catch: (cause) => new AntigravityChildWorkReadError({ cause }),
   }).pipe(Effect.orElseSucceed(() => none));
 });
+
+/** Background tasks agy's transcript shows as over. An unreadable transcript shows none. */
+export const readAntigravityEndedBackgroundTasks = Effect.fn("readAntigravityEndedBackgroundTasks")(
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly sessionId: string;
+    /** Clock millis when the current agent process started. */
+    readonly agentStartedAt: number;
+  }) {
+    const none: ReadonlySet<string> = new Set();
+    if (!NATIVE_ID.test(input.sessionId)) return none;
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const profileRoot = await antigravityProfileRoot(input.profileDirectory);
+        if (profileRoot === undefined) return none;
+        const transcript = await readTranscriptTail(profileRoot, input.sessionId);
+        return readBackgroundTasks(transcript?.steps ?? [], input.agentStartedAt).ended;
+      },
+      catch: (cause) => new AntigravityChildWorkReadError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => none));
+  },
+);
 
 /**
  * Native swarm work the watchdog cannot see over ACP. A worker the roster marks working counts by

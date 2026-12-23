@@ -1634,6 +1634,7 @@ interface FinishedCodexCommand {
 
 interface AwaitedCodexCommand {
   readonly nativeThreadId: string;
+  readonly nativeTurnId: string;
   readonly command: string;
   readonly processId: string | undefined;
   readonly needsUserAction: boolean;
@@ -3110,6 +3111,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // Commands the agent said it waits on, by item id. A wait outlives its command until the
         // wake has a run: with neither listed, a parent takes this thread's last answer as final.
         const awaitedCommands = new Map<string, AwaitedCodexCommand>();
+        // The queue of wakes outlives this session, so closing it voids those still queued.
+        let sessionClosed = false;
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.sync(() => {
+            sessionClosed = true;
+            awaitedCommands.clear();
+          }),
+        );
         const withAwaitedCommands = (
           nativeThreadId: string,
           providerThread: OrchestrationV2ProviderThread,
@@ -3178,12 +3188,51 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           awaitedCommands.set(itemId, { ...wait, needsUserAction: false, phase });
           if (wait.needsUserAction) yield* publishAwaitedCommands(wait.nativeThreadId);
         });
+        /** Marks wakes as already sent, so a late or repeated `item/completed` sends none. */
+        const spendCommandWakes = (nativeTurnId: string, itemIds: Iterable<string>) =>
+          Ref.update(offeredContinuationItemsByTurn, (current) => {
+            const spent = new Set([...(current.get(nativeTurnId) ?? []), ...itemIds]);
+            return spent.size === 0 ? current : new Map(current).set(nativeTurnId, spent);
+          });
+        /** Drops the wakes a thread's ended commands still owe, reported by Codex or not. */
+        const dropEndedCommandWakes = Effect.fn("CodexAdapter.dropEndedCommandWakes")(function* (
+          nativeThreadId: string,
+        ) {
+          const unknownOutcomes = yield* Ref.get(unknownOutcomeCommandItemsByTurn);
+          for (const context of (yield* Ref.get(settledTurns)).values()) {
+            if (context.providerThread.nativeThreadRef?.nativeId !== nativeThreadId) continue;
+            yield* spendCommandWakes(
+              context.nativeTurnId,
+              unknownOutcomes.get(context.nativeTurnId) ?? [],
+            );
+          }
+          const ended = [...awaitedCommands].filter(
+            ([, wait]) => wait.nativeThreadId === nativeThreadId && wait.phase.type !== "running",
+          );
+          for (const [itemId, wait] of ended) {
+            // A queued wake is already spent, and its turn may be gone.
+            if (wait.phase.type !== "waking") yield* spendCommandWakes(wait.nativeTurnId, [itemId]);
+          }
+          yield* endAwaitedCommands(ended.map(([itemId]) => itemId));
+        });
+        /** The thread's process is gone, and with it every command it waited on. */
+        const dropThreadCommandWaits = Effect.fnUntraced(function* (nativeThreadId: string) {
+          yield* dropEndedCommandWakes(nativeThreadId);
+          yield* endAwaitedCommands(
+            [...awaitedCommands].flatMap(([itemId, wait]) =>
+              wait.nativeThreadId === nativeThreadId ? [itemId] : [],
+            ),
+          );
+        });
         /** Queues the run that reports a finished command, once per command. */
         const offerCommandWake = Effect.fn("CodexAdapter.offerCommandWake")(function* (
           context: ActiveCodexTurnContext,
           nativeTurnId: string,
           item: FinishedCodexCommand,
         ) {
+          if (sessionClosed) return;
+          // Read first: a wait dropped from here on must take this wake with it.
+          const awaited = awaitedCommands.has(item.id);
           if (continuationRequests === undefined) {
             yield* endAwaitedCommands([item.id]);
             return;
@@ -3200,7 +3249,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             return [false, updated] as const;
           });
           if (alreadyOffered) return;
-          const awaited = awaitedCommands.has(item.id);
           yield* holdAwaitedCommand(item.id, { type: "waking" });
           yield* continuationRequests.offer({
             threadId: context.projectionThreadId,
@@ -3227,7 +3275,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             },
             ...(awaited
               ? {
-                  // Stop drops the wait, and its wake with it.
+                  // Stop, or the thread or session closing, drops the wait and its wake with it.
                   dispatchIfCurrent: <A, E, R>(dispatch: Effect.Effect<A, E, R>) =>
                     Effect.suspend(() =>
                       awaitedCommands.has(item.id)
@@ -3759,9 +3807,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }
           // A cancelled command only lost its completion, so its wake is still due.
           if (status !== "cancelled") {
-            yield* endAwaitedCommands(
-              [...items.keys()].filter((itemId) => only === undefined || only.has(itemId)),
+            const ended = [...items.keys()].filter(
+              (itemId) => only === undefined || only.has(itemId),
             );
+            yield* spendCommandWakes(nativeTurnId, ended);
+            yield* endAwaitedCommands(ended);
           }
         });
 
@@ -6626,6 +6676,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   });
                   yield* releaseSettledTurnIfIdle(context.nativeTurnId);
                 }
+                yield* dropThreadCommandWaits(payload.threadId);
               }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
             ),
           ),
@@ -9885,36 +9936,51 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ...(yield* Ref.get(settledTurns)).values(),
             ].flatMap((context) =>
               context.subagent === null && context.providerThread.id === providerThread.id
-                ? [...(running.get(context.nativeTurnId)?.values() ?? [])]
+                ? [...(running.get(context.nativeTurnId)?.values() ?? [])].map((item) => ({
+                    item,
+                    nativeTurnId: context.nativeTurnId,
+                  }))
                 : [],
             );
             // Codex shows the agent a command's session ID, which is its item's process id.
-            const matched = [...new Set(taskIds)].filter((taskId) => {
-              const item = commands.find(({ id, processId }) => [processId, id].includes(taskId));
-              if (item === undefined) {
-                if (awaited) return false;
-                // The agent read the result itself, so it drops the wake that is still due.
-                const ended = [...awaitedCommands].find(
-                  ([id, wait]) =>
-                    wait.nativeThreadId === nativeThreadId &&
-                    wait.phase.type !== "running" &&
-                    [wait.processId, id].includes(taskId),
-                );
-                return ended !== undefined && awaitedCommands.delete(ended[0]);
+            const matched: Array<string> = [];
+            for (const taskId of new Set(taskIds)) {
+              const command = commands.find(({ item }) =>
+                [item.processId, item.id].includes(taskId),
+              );
+              if (command !== undefined) {
+                const { item, nativeTurnId } = command;
+                if (awaited) {
+                  awaitedCommands.set(item.id, {
+                    nativeThreadId,
+                    nativeTurnId,
+                    command: item.command,
+                    processId: item.processId,
+                    needsUserAction: needsUserAction === true,
+                    phase: { type: "running" },
+                  });
+                } else {
+                  awaitedCommands.delete(item.id);
+                }
+                matched.push(taskId);
+                continue;
               }
-              if (awaited) {
-                awaitedCommands.set(item.id, {
-                  nativeThreadId,
-                  command: item.command,
-                  processId: item.processId,
-                  needsUserAction: needsUserAction === true,
-                  phase: { type: "running" },
-                });
-              } else {
-                awaitedCommands.delete(item.id);
+              if (awaited) continue;
+              const ended = [...awaitedCommands].find(
+                ([id, wait]) =>
+                  wait.nativeThreadId === nativeThreadId &&
+                  wait.phase.type !== "running" &&
+                  [wait.processId, id].includes(taskId),
+              );
+              if (ended === undefined) continue;
+              // The agent read the result itself, so it drops the wake that is still due.
+              const [itemId, wait] = ended;
+              awaitedCommands.delete(itemId);
+              if (wait.phase.type !== "waking") {
+                yield* spendCommandWakes(wait.nativeTurnId, [itemId]);
               }
-              return true;
-            });
+              matched.push(taskId);
+            }
             if (matched.length > 0) yield* publishAwaitedCommands(nativeThreadId);
             return { matched };
           }),
@@ -10378,6 +10444,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   archivedThreads.add(nativeThreadId);
                 }
                 loadedConfig.delete(nativeThreadId);
+                yield* dropThreadCommandWaits(nativeThreadId);
               } else {
                 const closing = yield* unsubscribeNativeThread(nativeThreadId);
                 if (unloadInput.awaitClosed === true) yield* Deferred.await(closing);
@@ -10428,14 +10495,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             function* (requestedInput) {
               const nativeThreadId = requestedInput.providerThread.nativeThreadRef?.nativeId;
               // Stopping the thread also stops a wake whose command already ended.
-              if (requestedInput.requestRuntimeRestart === true) {
-                yield* endAwaitedCommands(
-                  [...awaitedCommands].flatMap(([itemId, wait]) =>
-                    wait.nativeThreadId === nativeThreadId && wait.phase.type !== "running"
-                      ? [itemId]
-                      : [],
-                  ),
-                );
+              if (requestedInput.requestRuntimeRestart === true && nativeThreadId != null) {
+                yield* dropEndedCommandWakes(nativeThreadId);
               }
               const continuation =
                 nativeThreadId == null ? undefined : turnContinuations.get(nativeThreadId);
@@ -10526,6 +10587,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               });
               for (const context of interruptTargetContexts) {
                 yield* trackInterruptTarget(context);
+              }
+              // An exit check that began before the turns were marked can still have ended a command.
+              if (turnInput.requestRuntimeRestart === true && nativeThreadId != null) {
+                yield* turnTerminalizationPermit.withPermits(1)(
+                  dropEndedCommandWakes(nativeThreadId),
+                );
               }
               const registeredActiveTurns = yield* Ref.get(activeTurns);
               for (const target of interruptTargets) {

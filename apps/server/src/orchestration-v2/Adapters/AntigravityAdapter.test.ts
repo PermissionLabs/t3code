@@ -205,6 +205,14 @@ const taskStep = (index: number, commandLine: string, created_at = "2026-12-06T0
     { status: "RUNNING", created_at },
   );
 
+const finishStep = (index: number, taskId: string) =>
+  tStep(
+    index,
+    "SYSTEM_MESSAGE",
+    `[Message] sender=${taskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskId}" finished with result: ok`,
+    { source: "SYSTEM" },
+  );
+
 const makeAgyProfile = Effect.fn("makeAgyProfile")(function* (prefix = "t3-agy-") {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -2188,15 +2196,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
 
       yield* finish(first);
       assert.deepEqual(yield* wait([2], false), []);
-      yield* profile.writeTranscript(SESSION_ID, [
-        ...steps,
-        tStep(
-          5,
-          "SYSTEM_MESSAGE",
-          `[Message] sender=${task(2)} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task(2)}" finished with result: ok`,
-          { source: "SYSTEM" },
-        ),
-      ]);
+      yield* profile.writeTranscript(SESSION_ID, [...steps, finishStep(5, task(2))]);
       assert.deepEqual(yield* wait([1, 2], false), []);
       assert.deepEqual(waitsOnUser(), [second.toolCallId]);
 
@@ -2210,6 +2210,103 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* TestClock.adjust("5 seconds");
       assert.equal((yield* turn.awaitTerminal()).status, "completed");
       assert.deepEqual(waitsOnUser(), []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each(["unreadable", "naming another call id"] as const)(
+    "never ties an ended command's task to its rerun with agy's step records %s",
+    (records) =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-rerun-");
+        const commandLine = "npm run login";
+        const command = (toolCallId: string) => ({
+          toolCallId,
+          kind: "execute" as const,
+          title: commandLine,
+          rawInput: { CommandLine: commandLine },
+        });
+        const [first, rerun] = [command("call_first"), command("call_rerun")];
+        const started = (tool: typeof first) => ({
+          sessionUpdate: "tool_call" as const,
+          ...tool,
+          status: "in_progress" as const,
+        });
+        const agy = yield* openRunningCommand(
+          {},
+          { profileDirectory: profile.dir, initialToolCalls: [started(first)] },
+        );
+        yield* agy.thread.startTurn("log in");
+        yield* agy.awaitPromptSettled();
+        if (records === "naming another call id") {
+          yield* profile.writeCommandStep(2, "permission_first");
+          yield* profile.writeCommandStep(6, "permission_rerun");
+        }
+        const task = (index: number) => `${SESSION_ID}/task-${index}`;
+        const wait = (index: number, awaited = true) =>
+          agy.harness.session.awaitBackgroundTasks!({
+            providerThread: agy.thread.currentProviderThread(),
+            taskIds: [task(index)],
+            awaited,
+            ...(awaited ? { needsUserAction: true } : {}),
+          }).pipe(Effect.map(({ matched }) => matched));
+        const waitsOnUser = () =>
+          (agy.thread.currentProviderThread().pendingBackgroundTasks ?? []).flatMap((entry) =>
+            entry.needsUserAction ? [entry.taskId] : [],
+          );
+
+        const announced = taskStep(2, commandLine, "1970-01-01T00:00:01Z");
+        yield* profile.writeTranscript(SESSION_ID, [announced]);
+        yield* TestClock.adjust("2 seconds");
+        yield* agy.send(u.cmdDone(first));
+        yield* agy.send(started(rerun));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.nativeItemRef?.nativeId === rerun.toolCallId,
+        );
+        // The transcript has neither the first command's end nor the rerun's start yet.
+        assert.deepEqual(yield* wait(2), []);
+        assert.deepEqual(yield* wait(2, false), []);
+        assert.deepEqual(waitsOnUser(), []);
+
+        yield* profile.writeTranscript(SESSION_ID, [
+          announced,
+          finishStep(5, task(2)),
+          taskStep(6, commandLine, "1970-01-01T00:00:03Z"),
+        ]);
+        assert.deepEqual(yield* publishingThread(agy.harness, wait(6)), [task(6)]);
+        assert.deepEqual(waitsOnUser(), [rerun.toolCallId]);
+        assert.deepEqual(yield* wait(2, false), []);
+        assert.deepEqual(waitsOnUser(), [rerun.toolCallId]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("ends a wait on the user whose end only agy's transcript has", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-ag-user-lost-end-");
+      const agy = yield* openRunningCommand({}, { profileDirectory: profile.dir });
+      const announced = taskStep(2, agy.command.title);
+      yield* profile.writeTranscript(SESSION_ID, [announced]);
+      const turn = yield* agy.thread.startTurn("log in");
+      yield* agy.awaitPromptSettled();
+      const taskId = `${SESSION_ID}/task-2`;
+      yield* publishingThread(
+        agy.harness,
+        agy.harness.session.awaitBackgroundTasks!({
+          providerThread: agy.thread.currentProviderThread(),
+          taskIds: [taskId],
+          awaited: true,
+          needsUserAction: true,
+        }),
+      );
+      yield* TestClock.adjust("2 hours");
+      assert.isTrue(
+        agy.thread.currentProviderThread().pendingBackgroundTasks?.[0]?.needsUserAction,
+      );
+
+      yield* profile.writeTranscript(SESSION_ID, [announced, finishStep(3, taskId)]);
+      yield* TestClock.adjust("31 minutes");
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      assert.isEmpty(agy.thread.currentProviderThread().pendingBackgroundTasks ?? []);
     }).pipe(Effect.provide(layerSession)),
   );
 
@@ -3653,6 +3750,22 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
       assert.deepEqual(waits(), [agy.command.toolCallId]);
       yield* TestClock.adjust("2 hours");
       assert.deepEqual(waits(), []);
+
+      const turn4 = yield* agy.thread.startTurn("turn 4");
+      yield* Queue.take(answered);
+      yield* wait({ awaited: true, needsUserAction: true });
+      yield* endReply(13);
+      assert.equal((yield* turn4.awaitTerminal()).status, "completed");
+      yield* profile.writeTranscript(SESSION_ID, [
+        taskStep(2, agy.command.title),
+        finishStep(3, taskIds[0]!),
+      ]);
+      // ACP never reports the end, so the transcript is what ends this wait.
+      yield* TestClock.adjust("31 minutes");
+      yield* agy.harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) => e === agy.harness.eventsOf("provider_thread.updated").at(-1) && waits().length === 0,
+      );
     }).pipe(Effect.provide(layerSession)),
   );
 

@@ -49,6 +49,7 @@ import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -5092,6 +5093,128 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
         }
         assert.deepEqual(waits(), []);
         assert.lengthOf(continuationRequests, 1);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["Stop", "waiting: false", "thread/closed"] as const)(
+    "sends no wake for a late completion after %s dropped the exited command",
+    (drop) =>
+      Effect.gen(function* () {
+        const { harness, thread, controller, nativeThreadId, continuationRequests } =
+          yield* openCodexHarness({
+            scenario: `codex-bg-late-completion-${drop.replaceAll(/\W/g, "-")}`,
+            client: { onTurnStart: () => Effect.void },
+          });
+        const emit = (status: "inProgress" | "completed") =>
+          controller.emitCommand({
+            threadId: nativeThreadId(),
+            turnId: "fake-codex-turn-1",
+            id: "login",
+            command: BG_COMMAND,
+            processId: "4242",
+            status,
+          });
+        const wait = (awaited: boolean) =>
+          harness.session.awaitBackgroundTasks!({
+            providerThread: thread.currentProviderThread(),
+            taskIds: ["4242"],
+            awaited,
+            ...(awaited ? { needsUserAction: true } : {}),
+          });
+        const turn = yield* thread.startTurn("log in");
+        yield* turn.awaitStarted();
+        yield* emit("inProgress");
+        yield* wait(true);
+        yield* controller.completeTurn({
+          threadId: nativeThreadId(),
+          turnId: "fake-codex-turn-1",
+          status: "completed",
+        });
+        const terminal = yield* turn.awaitTerminal();
+        yield* harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) =>
+            e.providerThread.pendingBackgroundTasks?.[0]?.awaited === true &&
+            e.providerThread.pendingBackgroundTasks[0].needsUserAction === undefined,
+        );
+
+        yield* publishingThread(
+          harness,
+          Effect.gen(function* () {
+            if (drop === "Stop") {
+              yield* harness.session.interruptTurn({
+                providerThread: thread.currentProviderThread(),
+                providerTurnId: terminal.providerTurnId,
+                requestRuntimeRestart: true,
+              });
+            } else if (drop === "thread/closed") {
+              yield* controller.emitNotification("thread/closed", { threadId: nativeThreadId() });
+            } else {
+              assert.deepEqual((yield* wait(false)).matched, ["4242"]);
+            }
+          }),
+        );
+        yield* emit("completed");
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "command_execution" && e.turnItem.status === "completed",
+        );
+        yield* emit("completed");
+        yield* TestClock.adjust("5 seconds");
+        yield* controller.emitNotification("thread/closed", { threadId: "unrelated-thread" });
+        assert.isEmpty(continuationRequests);
+        assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
+        assert.isFalse(yield* harness.session.hasPendingBackgroundWork!);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["thread", "session"] as const)(
+    "voids a queued wake once its %s closes",
+    (closed) =>
+      Effect.gen(function* () {
+        const sessionScope = yield* Scope.make();
+        yield* Effect.addFinalizer(() => Scope.close(sessionScope, Exit.void));
+        const { harness, thread, controller, nativeThreadId, continuationRequests } =
+          yield* openCodexHarness({
+            scenario: `codex-bg-queued-wake-${closed}`,
+            client: { onTurnStart: () => Effect.void },
+          }).pipe(Scope.provide(sessionScope));
+        const emit = (status: "inProgress" | "completed") =>
+          controller.emitCommand({
+            threadId: nativeThreadId(),
+            turnId: "fake-codex-turn-1",
+            id: "login",
+            command: BG_COMMAND,
+            processId: "4242",
+            status,
+          });
+        const turn = yield* thread.startTurn("log in");
+        yield* turn.awaitStarted();
+        yield* emit("inProgress");
+        yield* harness.session.awaitBackgroundTasks!({
+          providerThread: thread.currentProviderThread(),
+          taskIds: ["4242"],
+          awaited: true,
+        });
+        yield* emit("completed");
+        yield* controller.completeTurn({
+          threadId: nativeThreadId(),
+          turnId: "fake-codex-turn-1",
+          status: "completed",
+        });
+        yield* turn.awaitTerminal();
+        yield* controller.emitNotification("thread/closed", { threadId: "unrelated-thread" });
+        assert.lengthOf(continuationRequests, 1);
+
+        if (closed === "session") {
+          yield* Scope.close(sessionScope, Exit.void);
+        } else {
+          yield* controller.emitNotification("thread/closed", { threadId: nativeThreadId() });
+        }
+        const dispatched = yield* continuationRequests[0]!.dispatchIfCurrent!(
+          Effect.die("a closed wake must not dispatch"),
+        );
+        assert.isTrue(Option.isNone(dispatched));
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
