@@ -2307,6 +2307,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* TestClock.adjust("31 minutes");
       assert.equal((yield* turn.awaitTerminal()).status, "completed");
       assert.isEmpty(agy.thread.currentProviderThread().pendingBackgroundTasks ?? []);
+      assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
     }).pipe(Effect.provide(layerSession)),
   );
 
@@ -3766,6 +3767,10 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
         "provider_thread.updated",
         (e) => e === agy.harness.eventsOf("provider_thread.updated").at(-1) && waits().length === 0,
       );
+      // Open prompts hold the session on their own; only the ended command may be left.
+      yield* agy.releaseSteer;
+      yield* TestClock.adjust("1 second");
+      assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
     }).pipe(Effect.provide(layerSession)),
   );
 

@@ -3812,8 +3812,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const marked = yield* Ref.get(userActionToolCallIds);
           if (marked.size === 0 || flavor.endedBackgroundTasks === undefined) return;
           const ended = yield* flavor.endedBackgroundTasks(sessionId, runtimeStartedAt);
+          const detached = yield* Ref.get(detachedUnawaitedTools);
           for (const [toolCallId, taskId] of marked) {
-            if (ended.has(taskId)) yield* endUserAction(sessionId, toolCallId);
+            if (!ended.has(taskId)) continue;
+            yield* endUserAction(sessionId, toolCallId);
+            // ACP lost the end, so nothing else stops an earlier turn's command counting as running.
+            const owner = detached.get(toolCallId);
+            const tool = owner?.tools.get(toolCallId);
+            if (owner !== undefined && tool !== undefined && toolIsLive(tool)) {
+              yield* emitTool(owner, { ...tool, status: "completed" });
+            }
           }
         });
         const endedDetachedBackgroundCommandLimit = 16;
