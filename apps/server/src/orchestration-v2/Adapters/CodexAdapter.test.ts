@@ -4920,6 +4920,76 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("lists a wait on the user through later turns, until that command ends", () =>
+    Effect.gen(function* () {
+      const { harness, thread, controller, nativeThreadId, continuationSignal } =
+        yield* openCodexHarness({
+          scenario: "codex-bg-user-wait",
+          client: {
+            onTurnStart: () => Effect.void,
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "thread/backgroundTerminals/list"
+                ? Effect.succeed({
+                    data: [{ processId: "4242" }, { processId: "4243" }],
+                    nextCursor: null,
+                  })
+                : fallback(),
+          },
+        });
+      const emit = (id: "login" | "tests", status: "inProgress" | "completed") =>
+        controller.emitCommand({
+          threadId: nativeThreadId(),
+          turnId: "fake-codex-turn-1",
+          id,
+          command: BG_COMMAND,
+          processId: id === "login" ? "4242" : "4243",
+          status,
+        });
+      const wait = (taskId: string, input: { awaited: boolean; needsUserAction?: boolean }) =>
+        harness.session.awaitBackgroundTasks!({
+          providerThread: thread.currentProviderThread(),
+          taskIds: [taskId],
+          ...input,
+        });
+      const complete = (turnId: string) =>
+        controller.completeTurn({ threadId: nativeThreadId(), turnId, status: "completed" });
+      const rosters = () =>
+        harness
+          .eventsOf("provider_thread.updated")
+          .map(({ providerThread }) =>
+            (providerThread.pendingBackgroundTasks ?? [])
+              .map((task) => `${task.taskId}${task.needsUserAction ? "!" : ""}`)
+              .join(),
+          )
+          .filter((roster, index, all) => roster !== all[index - 1]);
+
+      const first = yield* thread.startTurn("log in and test");
+      yield* first.awaitStarted();
+      yield* emit("login", "inProgress");
+      yield* emit("tests", "inProgress");
+      assert.deepEqual(yield* wait("4242", { awaited: true, needsUserAction: true }), {
+        matched: ["4242"],
+      });
+      yield* wait("4243", { awaited: true });
+      assert.deepEqual(yield* wait("9999", { awaited: true, needsUserAction: true }), {
+        matched: [],
+      });
+      yield* complete("fake-codex-turn-1");
+      yield* first.awaitTerminal();
+
+      const second = yield* thread.startTurn("anything else?");
+      yield* second.awaitStarted();
+      yield* emit("tests", "completed");
+      yield* Queue.take(continuationSignal);
+      yield* emit("login", "completed");
+      yield* Queue.take(continuationSignal);
+      yield* complete("fake-codex-turn-2");
+      yield* second.awaitTerminal();
+      assert.deepEqual(rosters().slice(-4), ["login!", "login!,tests", "login!", ""]);
+      assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("settles a command Codex never completed once its terminal is gone", () =>
     Effect.gen(function* () {
       const {
@@ -5020,6 +5090,12 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
       });
       yield* thread.turn("Start bg.");
       assert.isTrue(yield* hasPendingBackgroundWork);
+      yield* harness.session.awaitBackgroundTasks!({
+        providerThread: thread.currentProviderThread(),
+        taskIds: ["4242"],
+        awaited: true,
+        needsUserAction: true,
+      });
 
       const unload = yield* harness.session.unloadThread!({
         providerThread: thread.currentProviderThread(),
@@ -5045,6 +5121,7 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
       });
       assert.isFalse(yield* hasPendingBackgroundWork);
       assert.isEmpty(continuationRequests);
+      assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

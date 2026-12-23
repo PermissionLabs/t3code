@@ -39,6 +39,9 @@ export interface CodexRuntimeInfo {
   readonly reasoningEffort?: string | undefined;
 }
 
+const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
+  'To wait for a command still running, call `t3_background_wait` with `taskIds: ["<session ID>"]` before ending your turn; T3 wakes you when it exits. If only the user can end it (a sign-in), add `needsUserAction: true`.';
+
 /** Keep this outside collaboration mode; model-catalog mode text overrides client developer_instructions. */
 export function buildCodexAdditionalContext(
   runtime: CodexRuntimeInfo,
@@ -57,6 +60,7 @@ export function buildCodexAdditionalContext(
         { kind: "application" as const, value: section },
       ]),
     ),
+    t3_code_background_wait: { kind: "application", value: CODEX_BACKGROUND_WAIT_INSTRUCTIONS },
     t3_code_runtime: {
       kind: "application",
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
