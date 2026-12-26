@@ -6,6 +6,7 @@ import type { ServerSettings } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  withGenericProviderEnvironment,
   buildProviderInstanceOverridePatch,
   managedInstanceLocks,
   canWriteProviderOverride,
@@ -165,4 +166,16 @@ describe("managedInstanceLocks", () => {
     expect(locks && [...locks.environmentNames]).toEqual(["OPENAI_BASE_URL", "HTTPS_PROXY"]);
     expect(locks?.reason).toBe("Managed by Example Corp.");
   });
+});
+
+it("keeps a field's variable after the unset prefix that would clear it", () => {
+  const variable = (name: string, value: string) => ({ name, value, sensitive: false });
+  const unset = { ...variable("CURSOR_", ""), unset: "prefix" as const };
+  const key = variable("CURSOR_API_KEY", "key");
+  const next = withGenericProviderEnvironment(
+    { driver: ProviderDriverKind.make("cursor"), environment: [unset, key, variable("A", "1")] },
+    new Set([key.name]),
+    [unset, variable("A", "2"), variable("B", "3")],
+  );
+  expect(next.environment).toEqual([unset, key, variable("A", "2"), variable("B", "3")]);
 });

@@ -20592,7 +20592,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchWithReceiptEffect owns the dispatch span; these wrappers select the thread locks.
   const dispatchWithReceipt = (command: DispatchCommand) =>
-    UPDATE_GATED_COMMANDS.has(command.type)
+    UPDATE_GATED_COMMANDS.has(command.type) ||
+    (command.type === "thread.create" && command.initialMessage !== undefined)
       ? updateGate.admit(lockedDispatch(command)).pipe(
           Effect.catchTags({
             ServerUpdatingError: (cause) =>

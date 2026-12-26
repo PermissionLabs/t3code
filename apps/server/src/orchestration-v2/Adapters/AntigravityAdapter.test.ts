@@ -2366,7 +2366,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       assert.isTrue(
         agy.thread.currentProviderThread().pendingBackgroundTasks?.[0]?.needsUserAction,
       );
-      yield* turn.interrupt();
+      yield* turn.interrupt({ requestRuntimeRestart: true });
       assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
       assert.deepEqual(agy.thread.currentProviderThread().pendingBackgroundTasks, []);
     }).pipe(Effect.provide(layerSession)),
@@ -4150,7 +4150,7 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
     () =>
       Effect.gen(function* () {
         const profile = yield* makeAgyProfile("t3-agy-wake-hold-");
-        const followUpUsageSent = yield* Deferred.make<void>();
+        const answered = yield* Queue.unbounded<number>();
         const agy = yield* openRunningCommand(
           { WaitMsBeforeAsync: 10000 },
           {
@@ -4158,12 +4158,12 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
             agentVersion: "1.5.29",
             holdsFirstPrompt: true,
             skipInitialUsage: true,
-            onFollowUpPrompt: ({ send }) =>
+            onFollowUpPrompt: ({ attempt, send }) =>
               Effect.gen(function* () {
                 yield* send(u.msg("The long build is still running."));
-                yield* profile.writePlannerStep(2, { status: 3 });
+                yield* profile.writePlannerStep(attempt + 5, { status: 3 });
                 yield* send(AGY_USAGE);
-                yield* Deferred.succeed(followUpUsageSent, undefined);
+                yield* Queue.offer(answered, attempt);
                 return undefined;
               }),
           },
@@ -4211,13 +4211,34 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
         assert.equal((yield* wake.awaitTerminal()).status, "completed");
 
         const followUp = yield* agy.thread.startTurn("is the build done?");
-        yield* Deferred.await(followUpUsageSent);
+        yield* Queue.take(answered);
         yield* TestClock.adjust("11 seconds");
         assert.equal((yield* followUp.awaitTerminal()).status, "completed");
         // A recycle after the follow-up kills agy and with it the long build; the next send respawns it.
-        yield* agy.thread.startTurn("next message");
-        yield* TestClock.adjust("11 seconds");
+        const next = yield* agy.thread.startTurn("next message");
+        yield* Queue.take(answered);
         assert.equal(agy.spawnCount(), 1, "agy was restarted while the long build still ran");
+
+        // Waiting on it again holds the process open, with no prompt left to do so.
+        const taskId = `${SESSION_ID}/task-5`;
+        yield* profile.writeTranscript(SESSION_ID, [taskStep(5, longCommand.title)]);
+        const { matched } = yield* publishingThread(
+          agy.harness,
+          agy.harness.session.awaitBackgroundTasks!({
+            providerThread: agy.thread.currentProviderThread(),
+            taskIds: [taskId],
+            awaited: true,
+            needsUserAction: true,
+          }),
+        );
+        assert.deepEqual(matched, [taskId]);
+        yield* profile.writePlannerStep(20, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* next.awaitTerminal()).status, "completed");
+        yield* agy.releaseSteer;
+        yield* TestClock.adjust("11 seconds");
+        assert.isTrue(yield* agy.harness.session.hasPendingBackgroundWork!);
       }).pipe(Effect.provide(layerSession)),
   );
 

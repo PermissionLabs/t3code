@@ -42,6 +42,7 @@ import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Quiescence from "@t3tools/shared/Quiescence";
+import * as UpdateGate from "../cloud/updateGate.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
@@ -5233,4 +5234,44 @@ it.effect("a wake reads a delegated child's history only to join an open follow-
     assert.equal((yield* send("joins-owner", "wake")).delegatedTaskId, first.delegatedTaskId);
     assert.lengthOf(yield* tasks, 4);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("an update refuses a create that would start a turn, and still takes a bare one", () =>
+  Effect.gen(function* () {
+    const gate = yield* UpdateGate.make();
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const create = (name: string) => ({
+        type: "thread.create" as const,
+        commandId: CommandId.make(`create-${name}`),
+        threadId: ThreadId.make(`thread:${name}`),
+        projectId: ProjectId.make("project:update-gate"),
+        title: name,
+        modelSelection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+      });
+      yield* gate.close;
+      yield* orchestrator.dispatch(create("bare"));
+      const refused = yield* orchestrator
+        .dispatch({
+          ...create("launch"),
+          initialMessage: {
+            messageId: MessageId.make("message:launch"),
+            text: "Start",
+            attachments: [],
+          },
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(refused.cause, UpdateGate.ServerUpdatingError);
+    }).pipe(
+      Effect.provide(
+        makeTestLayer().pipe(Layer.provide(Layer.succeed(UpdateGate.UpdateGate, gate))),
+      ),
+    );
+  }),
 );

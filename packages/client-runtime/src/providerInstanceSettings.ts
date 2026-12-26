@@ -466,12 +466,16 @@ export function withGenericProviderEnvironment(
   environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>,
 ): ProviderInstanceConfig {
   const names = new Set(environment.map((variable) => variable.name));
-  return withProviderEnvironment(instance, [
-    ...(instance.environment ?? []).filter(
-      (variable) => fieldNames.has(variable.name) && !names.has(variable.name),
-    ),
-    ...environment,
-  ]);
+  // Order matters: an unset prefix clears what comes before it, so fields keep their place.
+  const generic = [...environment];
+  const kept = (instance.environment ?? []).flatMap((variable) =>
+    fieldNames.has(variable.name)
+      ? names.has(variable.name)
+        ? []
+        : [variable]
+      : generic.splice(0, 1),
+  );
+  return withProviderEnvironment(instance, [...kept, ...generic]);
 }
 
 /** The enabled, available provider that writes text such as titles: the chosen one, else the first. */

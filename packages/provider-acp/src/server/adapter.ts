@@ -3725,9 +3725,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           options?: { readonly excludeHoldExpired?: boolean; readonly commandsOnly?: boolean },
         ) {
           const detached = yield* Ref.get(detachedUnawaitedTools);
+          const awaitedAgain = yield* Ref.get(detachedAwaitedToolIds);
           for (const [toolCallId, owner] of detached) {
             if (sessionId !== null && owner.nativeThreadId !== sessionId) continue;
-            if (options?.excludeHoldExpired === true && holdExpiredCommandIds.has(toolCallId)) {
+            // A later turn that waits on the command again keeps its process alive.
+            if (
+              options?.excludeHoldExpired === true &&
+              holdExpiredCommandIds.has(toolCallId) &&
+              !awaitedAgain.has(toolCallId)
+            ) {
               continue;
             }
             const tool = owner.tools.get(toolCallId);

@@ -9113,6 +9113,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               if (!retainSettledContext) {
                 imageTurns.delete(input.nativeTurnId);
+                yield* Ref.update(offeredContinuationItemsByTurn, (current) => {
+                  if (!current.has(input.nativeTurnId)) return current;
+                  const updated = new Map(current);
+                  updated.delete(input.nativeTurnId);
+                  return updated;
+                });
               }
               return interruptAfterFinalize;
             }),

@@ -228,7 +228,6 @@ import {
 import { type LegendListRef } from "@legendapp/list/react";
 import { useThreadChatGitStatus, useWorkspaceVisit } from "../hooks/useWorkspaceRevision";
 import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
-import { buildThreadRouteParams } from "../threadRoutes";
 import { linkedSourceThread } from "@t3tools/shared/threadLinks";
 import type { LinkOriginBadgeOrigin } from "./chat/LinkOriginBadge";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
@@ -348,7 +347,6 @@ import {
 import { vcsEnvironment } from "../state/vcs";
 import {
   type EnvironmentPresentation,
-  useEnvironment,
   useEnvironmentLabel,
   useEnvironmentProvidersIgnoringCheckedAt,
   useEnvironments,
@@ -1277,7 +1275,7 @@ export default function ChatView(props: ChatViewProps) {
   // The badge names the linked environment that started this thread, and the thread there
   // that did when that environment said which. What it sent is shown, never trusted.
   const linkedSource = activeThreadShell == null ? null : linkedSourceThread(activeThreadShell);
-  const linkedSourceEnvironment = useEnvironment(linkedSource?.environmentId ?? null);
+  const linkedSourceLabel = useEnvironmentLabel(linkedSource?.environmentId ?? null);
   const linkedSourceRef =
     linkedSource === null
       ? null
@@ -1288,7 +1286,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadShell?.linkOrigin == null
       ? null
       : {
-          label: linkedSourceEnvironment?.label ?? activeThreadShell.linkOrigin.label,
+          label: linkedSourceLabel ?? activeThreadShell.linkOrigin.label,
           source:
             linkedSource === null || linkedSourceRef === null
               ? null
@@ -1299,17 +1297,11 @@ export default function ChatView(props: ChatViewProps) {
                       : cleanLinkedThreadTitle(linkedSourceShell.title)) || linkedSource.title,
                   link: linkedSource.link,
                   relation: linkedSource.relation,
-                  // Only an environment this client is connected to can open it.
-                  ...(linkedSourceEnvironment === null
-                    ? {}
-                    : {
-                        open: (): void => {
-                          void navigate({
-                            to: "/$environmentId/$threadId",
-                            params: buildThreadRouteParams(linkedSourceRef),
-                          });
-                        },
-                      }),
+                  open: (): void =>
+                    void onOpenRelatedThreadStable(
+                      linkedSourceRef.threadId,
+                      linkedSourceRef.environmentId,
+                    ),
                 },
         };
   const limitRecoveryRun =
@@ -4287,7 +4279,8 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadLinkOrigin={linkOriginBadge}
               activeThreadLinkFenceReleased={activeThreadShell?.linkFenceReleasedAt != null}
               activeProject={activeProject ?? null}
-              originTitle={originLink?.title ?? null}
+              // The link badge already names and opens this source.
+              originTitle={linkOriginBadge?.source ? null : (originLink?.title ?? null)}
               originDescription={originLink?.description ?? null}
               onOpenOrigin={openOriginStable}
               originThreadEnvironmentId={originRef?.environmentId}
