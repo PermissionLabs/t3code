@@ -1,4 +1,7 @@
-import { OrchestratorMcpEnvironmentTarget, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  OrchestratorMcpEnvironmentTarget,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 

@@ -1,11 +1,10 @@
-import {
-  NonNegativeInt,
-  type EnvironmentId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2Subagent,
-  type ThreadHookEvent,
-} from "@t3tools/contracts";
+import { NonNegativeInt, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadHookEvent } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
