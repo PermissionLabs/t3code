@@ -1,12 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   PullRequestOperationError,
-  SourceControlProviderKind,
   type PullRequestActivity,
   type PullRequestCheck,
   type PullRequestComment,
   type PullRequestDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

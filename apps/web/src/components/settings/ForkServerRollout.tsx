@@ -1,4 +1,5 @@
-import type { EnvironmentId, ForkRolloutTarget } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ForkRolloutTarget } from "@t3tools/contracts/server";
 import { msg, type Msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 

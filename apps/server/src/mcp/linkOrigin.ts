@@ -1,10 +1,10 @@
+import type { OrchestrationV2LaunchedFrom } from "@t3tools/contracts/orchestrationV2";
 import {
   linkOriginIsFenced,
-  type OrchestrationV2LaunchedFrom,
-  OrchestratorMcpFailure,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import type * as McpInvocationContext from "./McpInvocationContext.ts";

@@ -1,9 +1,9 @@
-import {
-  CommandId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2DelegatedTaskChildState,
-  type OrchestrationV2DomainEvent,
-} from "@t3tools/contracts";
+import { CommandId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2DelegatedTaskChildState,
+  OrchestrationV2DomainEvent,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

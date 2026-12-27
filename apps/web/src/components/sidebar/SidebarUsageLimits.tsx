@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AuthProvidersManageScope } from "@t3tools/contracts";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import {
   collectLimitAccounts,

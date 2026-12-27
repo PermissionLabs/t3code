@@ -1,13 +1,13 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
-  type EnvironmentId,
   ForkRollout,
   ForkRolloutError,
   type ForkRolloutStartInput,
   type ForkRolloutTarget,
-  OrchestratorMcpFailure,
   ServerSelfUpdateOutcome,
   ServerUpdateJob,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
