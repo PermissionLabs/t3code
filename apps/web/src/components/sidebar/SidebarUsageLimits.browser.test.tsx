@@ -164,6 +164,58 @@ async function dragHandle(handle: HTMLElement, fromY: number, toY: number) {
   });
 }
 
+describe("SidebarUsageLimits accounts", () => {
+  it("lists each account's own quota and reset, and keeps one row for a single account", async () => {
+    const claude = (instanceId: string, name: string | undefined, used: number, reset: string) => {
+      const base = makeProvider("claudeAgent", instanceId, [
+        { id: "seven_day", label: "Weekly", usedPercent: used },
+      ]);
+      return {
+        ...base,
+        ...(name ? { displayName: name } : {}),
+        auth: { status: "authenticated" as const, email: `${instanceId}@example.com` },
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: used,
+              resetsAt: reset,
+            },
+          ],
+        },
+      } satisfies ServerProvider;
+    };
+    using _storage = setup([
+      ...SINGLE_PROVIDER,
+      claude("claudeAgent", undefined, 0, "2026-10-26T03:00:00.000Z"),
+      claude("claudeAgent_claude_main", "Claude - main", 99, "2026-10-29T20:00:00.000Z"),
+    ]);
+    await using screen = await renderLimits();
+
+    const rows = (name: string) =>
+      screen.container.querySelector<HTMLElement>(`button[aria-label^="${name} "]`)!.innerText;
+    expect(rows("Claude").split("\n").filter(Boolean)).toEqual([
+      "Claude",
+      "Weekly",
+      "Claude",
+      "100% left",
+      "↻ 11h 0m",
+      "Claude - main",
+      "1% left",
+      "↻ 4d 4h",
+    ]);
+    expect(rows("Codex").split("\n").filter(Boolean)).toEqual([
+      "Codex",
+      "5-hour",
+      "80% left",
+      "↻ 4h 0m",
+    ]);
+  });
+});
+
 describe("SidebarUsageLimits vertical resize", () => {
   it("defaults to 160px maxHeight without adding empty whitespace for short lists", async () => {
     using _storage = setup(SINGLE_PROVIDER);

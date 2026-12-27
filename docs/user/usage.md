@@ -7,7 +7,8 @@ Track token usage, cache hit rates, estimated API-equivalent costs, and pooled s
 
 On web and desktop, the bottom of the sidebar keeps subscription limits visible,
 including before you start a thread. It combines connected environments using the
-same account deduplication as Limits. Click a provider to open Limits. While the
+same account deduplication as Limits. With several accounts for one provider, each
+account has its own remaining quota and reset time. Click a provider to open Limits. While the
 client is visible, readings refresh through the shared five-minute throttle;
 offline environments are excluded and marked rather than shown as fresh readings.
 
