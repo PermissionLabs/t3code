@@ -5,6 +5,8 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  type LimitAccount,
+  remainingPercent,
 } from "@t3tools/shared/usageLimits";
 import { collectLimitNotices, formatDuration } from "@t3tools/shared/usageLimitsCopy";
 import { useNavigate } from "@tanstack/react-router";
@@ -13,6 +15,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useEffect, useEffectEvent, useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { cn } from "../../lib/utils";
 import { environmentPresentations } from "../../state/presentation";
 import { readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
@@ -23,6 +26,43 @@ import { Button } from "../ui/button";
 import { useSidebar } from "../ui/sidebar";
 import { readUsagePagePreferences, saveUsagePagePreferences } from "../usage/usagePagePreferences";
 import { useSidebarUsageLimitsHeight } from "./useSidebarUsageLimitsHeight";
+
+/** Unnamed accounts share the provider's name, so several of them are told apart by where they are signed in. */
+function accountLabel(account: LimitAccount, fallback: string, manyUnnamed: boolean): string {
+  if (account.displayName) return account.displayName;
+  const where = manyUnnamed ? (account.environments[0]?.label ?? account.sourceLabel) : null;
+  return where ? `${fallback} · ${where}` : fallback;
+}
+
+function LimitRow({
+  label,
+  remaining,
+  resetAt,
+  now,
+  className,
+}: {
+  readonly label: string;
+  readonly remaining: number;
+  readonly resetAt: number | undefined;
+  readonly now: number;
+  readonly className?: string;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <span className={cn("flex min-w-0 items-baseline gap-2 text-2xs tabular-nums", className)}>
+      <span dir="auto" className="truncate text-muted-foreground">
+        {label}
+      </span>
+      <span className="ms-auto shrink-0">{gt`${{ percent: remaining }}% left`}</span>
+      {resetAt === undefined ? null : (
+        <span className="shrink-0 text-muted-foreground">
+          ↻ {formatDuration(Math.max(0, resetAt - now), m)}
+        </span>
+      )}
+    </span>
+  );
+}
 
 export function SidebarUsageLimits() {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
@@ -125,6 +165,8 @@ export function SidebarUsageLimits() {
         {pools.map((pool) => {
           const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
           const windows = displayLimitWindows(pool);
+          const perAccount = pool.accounts.length > 1;
+          const manyUnnamed = pool.accounts.filter((account) => !account.displayName).length > 1;
           return (
             <Button
               key={pool.driver}
@@ -146,21 +188,34 @@ export function SidebarUsageLimits() {
                   <span>{label}</span>
                 </span>
                 {windows.map((window) => {
-                  const reset = window.resets.find((entry) => entry.restoresPercent > 0);
-                  const resetsIn = reset ? formatDuration(Math.max(0, reset.at - now), m) : null;
-                  return (
-                    <span
-                      key={`${window.kind}:${window.id}`}
-                      className="flex min-w-0 items-baseline gap-2 text-2xs tabular-nums"
-                    >
-                      <span className="truncate text-muted-foreground">{window.label}</span>
-                      <span className="ms-auto shrink-0">
-                        {gt`${{ percent: window.remainingPercent }}% left`}
+                  const key = `${window.kind}:${window.id}`;
+                  if (perAccount) {
+                    return (
+                      <span key={key} className="flex min-w-0 flex-col gap-0.5">
+                        <span className="truncate text-start text-2xs text-muted-foreground">
+                          {window.label}
+                        </span>
+                        {window.members.map((member) => (
+                          <LimitRow
+                            key={member.account.key}
+                            className="ps-2"
+                            label={accountLabel(member.account, label, manyUnnamed)}
+                            remaining={remainingPercent(member.window)}
+                            resetAt={window.resets.find((entry) => entry.member === member)?.at}
+                            now={now}
+                          />
+                        ))}
                       </span>
-                      {resetsIn ? (
-                        <span className="shrink-0 text-muted-foreground">↻ {resetsIn}</span>
-                      ) : null}
-                    </span>
+                    );
+                  }
+                  return (
+                    <LimitRow
+                      key={key}
+                      label={window.label}
+                      remaining={window.remainingPercent}
+                      resetAt={window.resets.find((entry) => entry.restoresPercent > 0)?.at}
+                      now={now}
+                    />
                   );
                 })}
               </span>
