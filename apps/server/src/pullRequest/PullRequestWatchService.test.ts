@@ -282,6 +282,8 @@ describe("PullRequestWatchService", () => {
 case "$1 $2" in
   "oti-web pulls/9") echo '${pull("open", false)}' ;;
   "oti-web pulls/8") echo '${pull("closed", true)}' ;;
+  "oti-backend pulls/7") echo '${pull("open", false)}' ;;
+  "oti-backend commits/"*) echo '{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":"success","html_url":null}]}' ;;
   "oti-web commits/"*) echo '{"total_count":1,"check_runs":[{"name":"ci","status":"in_progress","conclusion":null,"html_url":null}]}' ;;
   *) echo "pl-gh-read: token request failed" >&2; exit 1 ;;
 esac
@@ -324,6 +326,12 @@ esac
               url: "https://github.com/PermissionLabs/oti-web/pull/8",
             }),
           ).toMatchObject({ watching: false, state: "merged" });
+          // The reader sees no commit statuses, so passing check runs are not a full green.
+          expect(
+            yield* harness.setWatching(true, {
+              url: "https://github.com/PermissionLabs/oti-backend/pull/7",
+            }),
+          ).toMatchObject({ watching: true, checksState: "passing", commitStatusesUnread: true });
           // The reactor reports a reader that has no token, so the watch still starts.
           expect(
             yield* harness.setWatching(true, {

@@ -97,6 +97,7 @@ import {
   PullRequestsToolkit,
   type ThreadPullRequestEntry,
   alreadyEndedWatchNext,
+  CHECK_RUNS_ALREADY_PASSED_WATCH_NEXT,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
   snoozedUnwatchNext,
   CHILD_PULL_REQUEST_REPORT_NEXT,
@@ -627,7 +628,12 @@ const make = Effect.gen(function* () {
           result.state !== undefined
             ? { ...result, next: alreadyEndedWatchNext(result.state) }
             : result.checksState === "passing"
-              ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
+              ? {
+                  ...result,
+                  next: result.commitStatusesUnread
+                    ? CHECK_RUNS_ALREADY_PASSED_WATCH_NEXT
+                    : CHECKS_ALREADY_PASSED_WATCH_NEXT,
+                }
               : result.snoozedUntil !== undefined
                 ? { ...result, next: snoozedUnwatchNext(result.snoozedUntil) }
                 : result,

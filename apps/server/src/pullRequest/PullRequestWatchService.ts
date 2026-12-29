@@ -82,6 +82,8 @@ export class PullRequestWatchService extends Context.Service<
         readonly state?: "merged" | "closed";
         /** CI as the start read saw it. Checks that already passed never wake the watch. */
         readonly checksState?: PullRequestChecksState;
+        /** Set when `checksState` covers check runs only, since the reader cannot see statuses. */
+        readonly commitStatusesUnread?: true;
         /** Set when a stop leaves the thread snoozed, so it does not return to the inbox yet. */
         readonly snoozedUntil?: string;
       },
@@ -105,7 +107,9 @@ const make = Effect.gen(function* () {
   const readSummary = (
     ...[ref, options]: Parameters<typeof pullRequests.summary>
   ): Effect.Effect<
-    Pick<PullRequestSummary, "state" | "headBranch" | "checksState">,
+    Pick<PullRequestSummary, "state" | "headBranch" | "checksState"> & {
+      readonly commitStatusesUnread?: true;
+    },
     PullRequestService.PullRequestError
   > => {
     const readerRepo =
@@ -118,6 +122,7 @@ const make = Effect.gen(function* () {
             state: detail.state,
             headBranch: detail.headBranch,
             checksState: rollupCheckStatuses(detail.checks.map((check) => check.status)),
+            commitStatusesUnread: true as const,
           })),
         )
       : pullRequests.summary(ref, options);
@@ -215,6 +220,7 @@ const make = Effect.gen(function* () {
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
+    let commitStatusesUnread = false;
     if (watching && !wasWatching) {
       const read = yield* readSummary(
         {
@@ -235,6 +241,7 @@ const make = Effect.gen(function* () {
       if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
+      commitStatusesUnread = read?.commitStatusesUnread === true;
     }
     const uuid = yield* random.uuidV4().pipe(Effect.orDie);
     const update = Effect.gen(function* () {
@@ -304,7 +311,10 @@ const make = Effect.gen(function* () {
       ...target,
       watching: watchedLink(after)?.watch !== undefined,
       wasWatching,
-      ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
+      ...(checksStateAtStart !== undefined && {
+        checksState: checksStateAtStart,
+        ...(commitStatusesUnread && { commitStatusesUnread }),
+      }),
       readStatus: watch === undefined ? null : (watch.readStatus ?? "pending"),
       ...(snoozedUntil !== undefined && { snoozedUntil }),
     };

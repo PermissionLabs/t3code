@@ -354,6 +354,11 @@ export const WatchPullRequestResult = Schema.Struct({
     }),
   ),
   checksState: Schema.optional(PullRequestChecksState),
+  commitStatusesUnread: Schema.optional(
+    Schema.Literal(true).annotate({
+      description: "checksState covers check runs only. This server cannot read commit statuses.",
+    }),
+  ),
   snoozedUntil: Schema.optional(
     Schema.String.annotate({
       description: "The thread stays snoozed until this time, so it is not back in the inbox yet.",
@@ -371,6 +376,9 @@ export const snoozedUnwatchNext = (snoozedUntil: string) =>
 
 export const CHECKS_ALREADY_PASSED_WATCH_NEXT =
   "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.";
+
+export const CHECK_RUNS_ALREADY_PASSED_WATCH_NEXT =
+  "Every check run already passes on this head, so no wake will come for them. This server cannot read commit statuses, so one may still be pending or failing, and the watch will not wake you for it. Do not report the PR as fully green. The watch still wakes you on later changes it can read.";
 
 export const ThreadPullRequestEntry = Schema.Struct({
   ...PullRequestIdentity,
