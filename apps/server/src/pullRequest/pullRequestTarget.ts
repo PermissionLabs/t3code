@@ -227,7 +227,7 @@ export const resolveBranchTarget = Effect.fn("PullRequestsToolkit.resolveBranchT
 >(
   thread: OrchestrationV2ThreadShell,
   project: OrchestrationProjectShell | undefined,
-  readSummary: (ref: PullRequestRef) => Effect.Effect<PullRequestSummary, E>,
+  readSummary: (ref: PullRequestRef) => Effect.Effect<Pick<PullRequestSummary, "headBranch">, E>,
 ) {
   // Status sync sets branchPullRequest later, so a PR this thread just opened counts too,
   // unless it is another branch's.

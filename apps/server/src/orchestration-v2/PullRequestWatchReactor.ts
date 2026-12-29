@@ -26,7 +26,6 @@ import {
 } from "../sourceControl/threadPullRequests.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -675,9 +674,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       ),
     ).pipe(Effect.map((landed) => landed.every(Boolean)));
 
-  const readerExecutable = yield* Config.String("T3CODE_PERMISSIONLABS_WATCH_READER").pipe(
-    Effect.orElseSucceed(() => undefined),
-  );
+  const readerExecutable = yield* PermissionLabsWatchReader.readerExecutable;
   const readerRepoOf = (group: WatchGroup) => {
     const { host, repository } = identityOf(group.targets[0]!.link);
     return PermissionLabsWatchReader.permissionLabsWatchRepo(host, repository);

@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EventId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
@@ -12,10 +13,12 @@ import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
@@ -260,6 +263,81 @@ describe("PullRequestWatchService", () => {
         }
       }),
     ),
+  );
+
+  // regression: the start read went to the host first, so a server without a GitHub login could
+  // not start any watch, although the reactor reads these repositories through the reader.
+  it.live(
+    "starts PermissionLabs watches through the reader on a server without a GitHub login",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const reader = `${yield* fs.makeTempDirectoryScoped()}/pl-gh-read`;
+          const pull = (state: string, merged: boolean) =>
+            `{"state":"${state}","merged":${merged},"mergeable":null,"head":{"ref":"agent/x","sha":"${"a".repeat(40)}"},"base":{"ref":"main"},"user":null}`;
+          yield* fs.writeFileString(
+            reader,
+            `#!/bin/sh
+case "$1 $2" in
+  "oti-web pulls/9") echo '${pull("open", false)}' ;;
+  "oti-web pulls/8") echo '${pull("closed", true)}' ;;
+  "oti-web commits/"*) echo '{"total_count":1,"check_runs":[{"name":"ci","status":"in_progress","conclusion":null,"html_url":null}]}' ;;
+  *) echo "pl-gh-read: token request failed" >&2; exit 1 ;;
+esac
+`,
+            { mode: 0o755 },
+          );
+          const opened = {
+            ...makeLink(9),
+            repository: "permissionlabs/oti-web",
+            url: "https://github.com/permissionlabs/oti-web/pull/9",
+            source: "created" as const,
+          };
+          const harness = yield* makeHarness({
+            thread: makeThread([opened], { branch: "agent/x" }),
+            readFailure: new PullRequestProviderError({
+              provider: SourceControlProviderKind.make("github"),
+              operation: "getChangeRequestSummary",
+              reason: "unauthenticated",
+              detail: "Not signed in.",
+            }),
+          }).pipe(
+            Effect.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({ T3CODE_PERMISSIONLABS_WATCH_READER: reader }),
+              ),
+            ),
+          );
+
+          // Names no PR, so the branch's unsynced PR is read too.
+          expect(yield* harness.setWatching(true, {})).toMatchObject({
+            number: 9,
+            watching: true,
+            checksState: "pending",
+          });
+          expect(yield* Ref.get(harness.commands)).toMatchObject([
+            { type: "thread.pull-request.watch", number: 9, checksPending: true },
+          ]);
+          expect(
+            yield* harness.setWatching(true, {
+              url: "https://github.com/PermissionLabs/oti-web/pull/8",
+            }),
+          ).toMatchObject({ watching: false, state: "merged" });
+          // The reactor reports a reader that has no token, so the watch still starts.
+          expect(
+            yield* harness.setWatching(true, {
+              url: "https://github.com/PermissionLabs/oti-root/pull/1",
+            }),
+          ).toMatchObject({ watching: true });
+          // Other repositories still need the host login.
+          expect(
+            yield* harness
+              .setWatching(true, { url: "https://github.com/t3tools/t3code/pull/9" })
+              .pipe(Effect.flip),
+          ).toMatchObject({ _tag: "PullRequestUnavailableError" });
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("tells the caller when the checks already passed, since no wake will report it", () =>

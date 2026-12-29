@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/pullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as ProcessRunner from "../processRunner.ts";
@@ -23,7 +24,7 @@ const pullSchema = Schema.Struct({
   state: Schema.Literals(["open", "closed"]),
   merged: Schema.Boolean,
   mergeable: Schema.NullOr(Schema.Boolean),
-  head: Schema.Struct({ sha: Schema.String }),
+  head: Schema.Struct({ ref: Schema.String, sha: Schema.String }),
   base: Schema.Struct({ ref: Schema.String }),
   user: actorSchema,
   merge_commit_sha: Schema.optional(Schema.NullOr(Schema.String)),
@@ -95,6 +96,7 @@ export type WatchDetail = Pick<
   PullRequestDetail,
   | "provider"
   | "state"
+  | "headBranch"
   | "baseBranch"
   | "headSha"
   | "checks"
@@ -106,6 +108,11 @@ export type WatchDetail = Pick<
   | "mergeCommitSha"
   | "mergedBy"
 > & { readonly capabilities: Pick<PullRequestDetail["capabilities"], "checksAlwaysReport"> };
+
+/** The `pl-gh-read` command, when this server reads PermissionLabs PRs without a GitHub login. */
+export const readerExecutable = Config.String("T3CODE_PERMISSIONLABS_WATCH_READER").pipe(
+  Effect.orElseSucceed(() => undefined),
+);
 
 export function permissionLabsWatchRepo(host: string, repository: string) {
   return host === "github.com"
@@ -161,6 +168,7 @@ export const read = Effect.fn("PermissionLabsWatchReader.read")(function* (
   const detail: WatchDetail = {
     provider: SourceControlProviderKind.make("github"),
     state: pull.merged ? "merged" : pull.state,
+    headBranch: pull.head.ref,
     baseBranch: pull.base.ref,
     headSha: pull.head.sha,
     checks: [],

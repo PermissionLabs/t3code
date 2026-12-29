@@ -1,6 +1,7 @@
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   PullRequestChecksState,
+  PullRequestSummary,
   PullRequestUnavailableError,
 } from "@t3tools/contracts/pullRequest";
 import type {
@@ -8,6 +9,7 @@ import type {
   PullRequestWatchReadStatus,
 } from "@t3tools/contracts/threadPullRequest";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { rollupCheckStatuses } from "@t3tools/source-control-core/server/pullRequestChecks";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -17,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as PermissionLabsWatchReader from "./PermissionLabsWatchReader.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   namesPullRequest,
@@ -96,6 +99,29 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const pullRequests = yield* PullRequestService.PullRequestService;
   const random = yield* SecureRandom.SecureRandom;
+  const readerExecutable = yield* PermissionLabsWatchReader.readerExecutable;
+  // The reactor reads these repositories through the reader, so starting a watch must not need
+  // the host login that such a server does not have.
+  const readSummary = (
+    ...[ref, options]: Parameters<typeof pullRequests.summary>
+  ): Effect.Effect<
+    Pick<PullRequestSummary, "state" | "headBranch" | "checksState">,
+    PullRequestService.PullRequestError
+  > => {
+    const readerRepo =
+      readerExecutable && ref.host !== undefined
+        ? PermissionLabsWatchReader.permissionLabsWatchRepo(ref.host, ref.repository)
+        : undefined;
+    return readerExecutable && readerRepo !== undefined
+      ? PermissionLabsWatchReader.read(readerExecutable, readerRepo, ref.number, false).pipe(
+          Effect.map(({ detail }) => ({
+            state: detail.state,
+            headBranch: detail.headBranch,
+            checksState: rollupCheckStatuses(detail.checks.map((check) => check.status)),
+          })),
+        )
+      : pullRequests.summary(ref, options);
+  };
   // Calls are ordered as they arrive. A start must not register its watch after a later stop
   // for the same thread and pull request, or it would undo a stop that already returned.
   let lastCall = 0;
@@ -148,7 +174,7 @@ const make = Effect.gen(function* () {
     const target = namesPullRequest(input.target)
       ? yield* resolveTarget(input.target, project)
       : yield* resolveBranchTarget(thread, project, (ref) =>
-          pullRequests.summary(ref).pipe(
+          readSummary(ref).pipe(
             Effect.catchTags({
               PullRequestOperationError: (cause) =>
                 Effect.fail(new PullRequestWatchFailedError({ cause })),
@@ -190,24 +216,22 @@ const make = Effect.gen(function* () {
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
     if (watching && !wasWatching) {
-      const read = yield* pullRequests
-        .summary(
-          {
-            projectId: thread.projectId,
-            host: target.host,
-            repository: target.repository,
-            number: target.number,
-            allowStale: false,
-          },
-          { recoverTransientFailure: false, bypassCache: true },
-        )
-        .pipe(
-          Effect.catchTags({
-            // Host and transport errors can recover while the watch is active.
-            // A failed read leaves the seed to the link's last sync.
-            PullRequestOperationError: () => Effect.undefined,
-          }),
-        );
+      const read = yield* readSummary(
+        {
+          projectId: thread.projectId,
+          host: target.host,
+          repository: target.repository,
+          number: target.number,
+          allowStale: false,
+        },
+        { recoverTransientFailure: false, bypassCache: true },
+      ).pipe(
+        Effect.catchTags({
+          // Host and transport errors can recover while the watch is active.
+          // A failed read leaves the seed to the link's last sync.
+          PullRequestOperationError: () => Effect.undefined,
+        }),
+      );
       if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
