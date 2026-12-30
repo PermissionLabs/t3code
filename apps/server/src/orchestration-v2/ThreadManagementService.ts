@@ -1974,6 +1974,7 @@ const make = Effect.gen(function* () {
     }
     const result = yield* dispatch({
       type: `thread.${input.action}`,
+      byAgent: true,
       commandId: input.commandId,
       threadId: input.threadId,
     });

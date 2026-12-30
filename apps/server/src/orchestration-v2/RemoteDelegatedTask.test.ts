@@ -405,7 +405,12 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           type: "delegated_task.child-lifecycle",
           commandId: CommandId.make(`command:lifecycle:${state}:${attempt}`),
           parentThreadId: parent.threadId,
-          taskId,
+          childThreadId: remoteChild.threadId,
+          environmentId: remoteChild.environmentId,
+          change: {
+            revision: state === "settled" ? 1 : state === "active" ? 2 : 3,
+            source: "manual",
+          },
           state,
         });
       const notices = Effect.map(orchestrator.getThreadProjection(parent.threadId), (projection) =>
@@ -416,10 +421,14 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
         ),
       );
 
-      yield* lifecycle("settled", "first");
-      // The same state seen again records nothing and tells no one twice.
-      const repeated = yield* lifecycle("settled", "again").pipe(Effect.flip);
-      assert.equal(repeated._tag, "OrchestratorDispatchError");
+      const attempts = yield* Effect.all(
+        [lifecycle("settled", "first"), lifecycle("settled", "again")],
+        { concurrency: 2 },
+      );
+      assert.lengthOf(
+        attempts.filter((result) => result.storedEvents.length > 0),
+        1,
+      );
       const settled = yield* orchestrator.getThreadProjection(parent.threadId);
       const task = settled.subagents.find((candidate) => candidate.id === taskId);
       assert.equal(task?.childLifecycle?.state, "settled");
@@ -434,7 +443,9 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.equal(settled.runs.find((run) => run.userMessageId === notice?.id)?.status, "queued");
 
       yield* lifecycle("active", "unsettled");
-      assert.equal((yield* notices).length, 2);
+      const stale = yield* lifecycle("settled", "late");
+      assert.isEmpty(stale.storedEvents);
+      assert.equal((yield* notices).length, 1);
 
       // A parent the user archived keeps the record but is not woken.
       yield* orchestrator.dispatch({
@@ -448,7 +459,7 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
         archived.subagents.find((candidate) => candidate.id === taskId)?.childLifecycle?.state,
         "archived",
       );
-      assert.equal((yield* notices).length, 2);
+      assert.equal((yield* notices).length, 1);
     }),
   );
 

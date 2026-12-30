@@ -69,6 +69,13 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     payload: {
       ...projection.thread,
       deletedAt: projection.thread.deletedAt ?? now,
+      lifecycleChange:
+        projection.thread.deletedAt !== null
+          ? projection.thread.lifecycleChange
+          : {
+              revision: (projection.thread.lifecycleChange?.revision ?? 0) + 1,
+              source: command.onlyIfUnused ? "automatic" : "manual",
+            },
       titleRegeneration: null,
       updatedAt: now,
     },

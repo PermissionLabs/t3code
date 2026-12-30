@@ -1262,6 +1262,14 @@ function delegatedCompletionWakeDetail(
     .join("\n\n");
 }
 
+// Unlike a timestamp, the revision distinguishes two settlements with a reopen between polls.
+function nextLifecycleChange(
+  thread: OrchestrationV2AppThread,
+  source: NonNullable<OrchestrationV2AppThread["lifecycleChange"]>["source"],
+) {
+  return { revision: (thread.lifecycleChange?.revision ?? 0) + 1, source };
+}
+
 const DELEGATED_CHILD_STATE_WORDS = {
   active: "is active again",
   settled: "was settled",
@@ -6310,13 +6318,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             archivedAt: now,
+            lifecycleChange: nextLifecycleChange(thread, command.byAgent ? "agent" : "manual"),
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             updatedAt: now,
           };
         case "thread.unarchive":
-          return { ...thread, archivedAt: null, updatedAt: now };
+          return {
+            ...thread,
+            archivedAt: null,
+            lifecycleChange: nextLifecycleChange(thread, "reactivation"),
+            updatedAt: now,
+          };
         case "thread.settle": {
           const wasPinned = thread.pinnedAt != null;
           const alreadySettled =
@@ -6324,6 +6338,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             settledOverride: "settled",
+            lifecycleChange: alreadySettled
+              ? thread.lifecycleChange
+              : nextLifecycleChange(
+                  thread,
+                  origin === "auto-settle" ? "automatic" : command.byAgent ? "agent" : "manual",
+                ),
             settledAt: alreadySettled ? thread.settledAt : (command.settledAt ?? now),
             // Settled threads refuse recovery, so an armed resume would stay hidden until un-settled.
             limitRecovery: thread.limitRecovery
@@ -6350,6 +6370,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             settledOverride: "active",
+            lifecycleChange:
+              thread.settledOverride === "settled"
+                ? nextLifecycleChange(thread, "reactivation")
+                : thread.lifecycleChange,
             settledAt: null,
             unsettledAt: alreadyPinnedActive
               ? (thread.unsettledAt ?? null)
@@ -6399,7 +6423,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             settledOverride:
               thread.settledOverride === "settled" ? "active" : thread.settledOverride,
             settledAt: thread.settledOverride === "settled" ? null : thread.settledAt,
-            ...(thread.settledOverride === "settled" ? { unsettledAt: now } : {}),
+            ...(thread.settledOverride === "settled"
+              ? {
+                  unsettledAt: now,
+                  lifecycleChange: nextLifecycleChange(thread, "reactivation"),
+                }
+              : {}),
             snoozedUntil: null,
             snoozedAt: null,
             lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
@@ -9191,6 +9220,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const now = yield* DateTime.now;
       const thread: OrchestrationV2AppThread = {
         ...projection.thread,
+        lifecycleChange:
+          projection.thread.settledOverride === "settled"
+            ? nextLifecycleChange(projection.thread, "reactivation")
+            : projection.thread.lifecycleChange,
         settledOverride: null,
         settledAt: null,
         unsettledAt:
@@ -13156,11 +13189,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* emitRemoteStopOwed(events, command, task, task.remoteChild);
   });
 
-  /**
-   * Records what a delegated task's thread became and queues a notice to the parent agent.
-   * A settled, archived or deleted parent only records it: waking it would undo the user
-   * putting it away.
-   */
+  // The parent lock makes the per-task hook records and the single wake one transaction.
   const dispatchDelegatedTaskChildLifecycle = Effect.fn(
     "orchestrationV2.dispatch.delegatedTaskChildLifecycle",
   )(function* (
@@ -13171,51 +13200,75 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
+    const { parentThreadId, childThreadId, environmentId, state, change } = command;
     const { thread, subagents } = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["subagents"], { subagentIds: [command.taskId] })
+      .getThreadRecords(
+        parentThreadId,
+        ["subagents"],
+        environmentId === undefined
+          ? { subagentChildThreadIds: [childThreadId] }
+          : { subagentRemoteChild: { environmentId, threadId: childThreadId } },
+      )
       .pipe(
         Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+          (cause) => new OrchestratorProjectionError({ threadId: parentThreadId, cause }),
         ),
       );
-    const task = subagents.find(
-      (candidate) => candidate.id === command.taskId && candidate.origin === "app_owned",
-    );
-    if (task === undefined) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Delegated task ${command.taskId} is not an app-owned task of thread ${command.parentThreadId}.`,
-      });
-    }
-    // An unchanged state records nothing, which the dispatcher refuses.
-    if ((task.childLifecycle?.state ?? "active") === command.state) return;
-    const now = yield* DateTime.now;
-    yield* emit(
-      events,
-      command,
-    )({
-      type: "subagent.updated",
-      threadId: command.parentThreadId,
-      ...(task.runId === null ? {} : { runId: task.runId }),
-      nodeId: task.id,
-      driver: task.driver,
-      occurredAt: now,
-      payload: {
-        ...task,
-        // Stamped with this event's time, so hooks can tell the change from later rewrites.
-        childLifecycle: { state: command.state, changedAt: now },
-        updatedAt: now,
-      },
-    });
+    const tasks = subagents.filter((candidate) => candidate.origin === "app_owned");
+    const revision = change?.revision;
     if (
+      revision !== undefined &&
+      tasks.some((task) => (task.childLifecycle?.revision ?? 0) > revision)
+    )
+      return;
+    const changed = tasks.filter(
+      ({ childLifecycle }) =>
+        (childLifecycle?.state ?? "active") !== state ||
+        (revision !== undefined && revision !== childLifecycle?.revision),
+    );
+    const task = changed[0];
+    if (!task) return;
+    const now = yield* DateTime.now;
+    const updates = yield* Effect.forEach(changed, (current) =>
+      Effect.gen(function* () {
+        const id = yield* mapDispatchError(command)(
+          idAllocator.allocate.event({
+            threadId: parentThreadId,
+            commandId: command.commandId,
+          }),
+        );
+        return {
+          id,
+          type: "subagent.updated",
+          threadId: parentThreadId,
+          ...(current.runId === null ? {} : { runId: current.runId }),
+          nodeId: current.id,
+          driver: current.driver,
+          occurredAt: now,
+          payload: {
+            ...current,
+            childLifecycle: {
+              state,
+              revision: revision ?? current.childLifecycle?.revision,
+              changedAt: now,
+              eventId: id,
+            },
+            updatedAt: now,
+          },
+        } satisfies OrchestrationV2DomainEvent;
+      }),
+    );
+    yield* Ref.update(events, (existing) => [...existing, ...updates]);
+    if (
+      state === "active" ||
+      change?.source !== "manual" ||
+      tasks.some((task) => task.childLifecycle?.revision === change.revision) ||
       thread.archivedAt !== null ||
       thread.deletedAt !== null ||
       thread.settledOverride === "settled" ||
       thread.settledAt !== null
-    ) {
+    )
       return;
-    }
     const notice = delegatedTaskChildLifecycleNotice(task, command.state);
     yield* dispatchMessage(
       {
@@ -20196,6 +20249,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
           command.type === "thread.background-work.settle" ||
+          command.type === "delegated_task.child-lifecycle" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
@@ -21643,6 +21697,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (input.action === "settle") {
             yield* dispatchWithReceiptEffect({
               type: "thread.settle",
+              byAgent: true,
               commandId: input.commandId,
               threadId: input.threadId,
               expectedLatestRunId: input.expectedLatestRunId,
@@ -21659,6 +21714,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           yield* dispatchCascade({
             type: "thread.archive",
+            byAgent: true,
             commandId: input.commandId,
             threadId: input.threadId,
           });

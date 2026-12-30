@@ -1413,6 +1413,9 @@ function threadDetail(
     ).length,
     ...(pendingQuestionRequestIds.length === 0 ? {} : { pendingQuestionRequestIds }),
     archived: projection.thread.archivedAt !== null,
+    ...(scope.client?.linked && projection.thread.lifecycleChange
+      ? { lifecycleChange: projection.thread.lifecycleChange }
+      : {}),
     ...threadSettlement(projection.thread),
     ...threadSnooze(shell, nowMs),
     ...(shell.pinnedAt != null ? { pinned: true } : {}),
@@ -2024,6 +2027,21 @@ const make = Effect.gen(function* () {
             .getThreadShell(candidate)
             .pipe(Effect.mapError(threadManagementFailure));
     if (shell === null || shell.deletedAt !== null) {
+      // A missing shell alone cannot distinguish a deletion from an unknown id on an older peer.
+      if (scope.client?.linked) {
+        const tombstone = yield* threadManagement.getThreadRecords(threadId, []).pipe(
+          Effect.map(({ thread }) =>
+            thread.deletedAt === null ? undefined : thread.lifecycleChange,
+          ),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (tombstone)
+          return yield* new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: `Thread ${threadId} is no longer available.`,
+            deletedLifecycle: tombstone,
+          });
+      }
       return yield* threadNotFound(
         threadManagement,
         scope,

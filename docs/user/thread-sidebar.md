@@ -110,9 +110,14 @@ When an agent delegates a task, settling the parent thread does not stop the tas
 the task's result still wakes the parent, which un-settles it. To treat settling as putting the
 work away, set `"delegatedTaskLifecycle": true` in the environment's `settings.json`. Then a
 settled parent is not woken: its results wait and are delivered if you un-settle or pin it. The
-parent agent is also told when you settle, un-settle, archive, or delete a task's own thread,
-including a task on a linked machine, which is checked about once a minute for 14 days after it
-finishes.
+parent agent gets one notice when you settle, archive, or delete a child thread, even if you
+sent several follow-ups. Automatic settlement, agent actions, and reopening a thread update
+each task's hooks without waking the parent.
+
+Linked threads are checked about once a minute for 14 days after the latest task finishes.
+Only the latest change between checks is visible. Update the parent environment first, then
+the linked environment. Older peers can still report state changes to hooks, but the parent
+stays quiet when the peer cannot confirm who made the change.
 
 To act on these changes outside T3 Code, add `threadHooks` to `settings.json`. Each entry runs
 a shell command on this machine for the events it lists, with the event as one line of JSON on

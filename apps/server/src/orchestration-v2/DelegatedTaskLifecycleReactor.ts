@@ -5,7 +5,6 @@ import type {
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
@@ -43,10 +42,7 @@ const lifecycleThread = (event: OrchestrationV2DomainEvent) => {
   }
 };
 
-/**
- * Tells the parent of a delegated task here when its child thread is settled, made active
- * again, archived or deleted. Tasks in a linked environment are followed by RemoteDelegation.
- */
+/** Records local child transitions. RemoteDelegation follows children on linked machines. */
 export class DelegatedTaskLifecycleReactor extends Context.Service<
   DelegatedTaskLifecycleReactor,
   {
@@ -60,44 +56,74 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
 
-  const handle: DelegatedTaskLifecycleReactor["Service"]["handle"] = Effect.fnUntraced(
-    function* (event) {
-      const child = lifecycleThread(event);
-      if (child === undefined) return;
+  const record = Effect.fn("DelegatedTaskLifecycleReactor.record")(
+    function* (child: OrchestrationV2AppThread, key: string) {
       const parentThreadId = child.lineage.parentThreadId;
       if (parentThreadId === null || child.lineage.relationshipToParent !== "subagent") return;
       if (!(yield* settings.getSettings).delegatedTaskLifecycle) return;
-      const { subagents } = yield* projections.getThreadRecords(parentThreadId, ["subagents"]);
-      const task = subagents.find(
-        (candidate) => candidate.origin === "app_owned" && candidate.childThreadId === child.id,
-      );
-      if (task === undefined) return;
+      const { subagents } = yield* projections.getThreadRecords(parentThreadId, ["subagents"], {
+        subagentChildThreadIds: [child.id],
+      });
       const state = delegatedChildState(child);
-      if ((task.childLifecycle?.state ?? "active") === state) return;
+      if (
+        !subagents.some(
+          (task) =>
+            task.origin === "app_owned" &&
+            ((task.childLifecycle?.state ?? "active") !== state ||
+              (child.lifecycleChange?.revision ?? 0) > (task.childLifecycle?.revision ?? 0)),
+        )
+      )
+        return;
       yield* engine.dispatch({
         type: "delegated_task.child-lifecycle",
-        commandId: CommandId.make(
-          `server:delegated-task-lifecycle:${task.id}:${state}:${DateTime.toEpochMillis(event.occurredAt)}`,
-        ),
+        commandId: CommandId.make(`server:delegated-task-lifecycle:${key}`),
         parentThreadId,
-        taskId: task.id,
+        childThreadId: child.id,
+        change: child.lifecycleChange,
         state,
       });
     },
-    (effect, event) =>
+    (effect, child) =>
       effect.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("telling a parent about its delegated task's thread failed", {
-            threadId: event.threadId,
+            threadId: child.id,
             cause,
           }),
         ),
       ),
   );
 
+  const handle: DelegatedTaskLifecycleReactor["Service"]["handle"] = (event) => {
+    const child = lifecycleThread(event);
+    return child === undefined ? Effect.void : record(child, event.id);
+  };
+
   const start: DelegatedTaskLifecycleReactor["Service"]["start"] = () =>
     forkParked(
-      Stream.runForEach(engine.streamDomainEvents, handle).pipe(
+      Effect.gen(function* () {
+        const afterSequence = yield* engine.latestEventSequence;
+        if ((yield* settings.getSettings).delegatedTaskLifecycle) {
+          yield* projections.pendingLocalChildLifecycles.pipe(
+            Effect.flatMap((ids) =>
+              Effect.forEach(
+                ids,
+                (id) =>
+                  projections
+                    .getThread(id)
+                    .pipe(
+                      Effect.flatMap((child) => record(child, `recover:${afterSequence}:${id}`)),
+                    ),
+                { discard: true },
+              ),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("recovering delegated child states failed", { cause }),
+            ),
+          );
+        }
+        yield* Stream.runForEach(engine.streamReactorEvents("lifecycle", afterSequence), handle);
+      }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("delegated task lifecycle event stream failed", { cause }),
         ),

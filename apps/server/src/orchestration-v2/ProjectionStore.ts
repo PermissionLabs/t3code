@@ -730,6 +730,10 @@ export interface ProjectionRecordFilter {
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentStatuses?: ReadonlyArray<OrchestrationV2Subagent["status"]>;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
+  readonly subagentRemoteChild?: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  };
   readonly subagentRemoteResult?: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
@@ -1117,14 +1121,19 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
     ProjectionStoreV2Error
   >;
+  readonly pendingLocalChildLifecycles: Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionStoreV2Error
+  >;
   /**
-   * Remote delegated tasks that finished since `since` whose thread there was not yet seen
-   * archived or deleted, on parents that are neither archived nor deleted.
+   * The latest completion per remote child sets the follow deadline, including after restart.
    */
-  readonly getFinishedRemoteDelegatedTasks: (
-    since: DateTime.Utc,
-  ) => Effect.Effect<
-    ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
+  readonly getFinishedRemoteDelegatedTasks: (since: DateTime.Utc) => Effect.Effect<
+    ReadonlyArray<{
+      readonly parentThreadId: ThreadId;
+      readonly taskId: NodeId;
+      readonly reconcile: boolean;
+    }>,
     ProjectionStoreV2Error
   >;
   readonly getTurnStartContext: (
@@ -5850,6 +5859,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ? yield* recentCommandRunIds(threadId, filter.recentCommandRuns)
             : null;
         const recentRunIds = recentRuns === null ? null : encodeIdList(recentRuns);
+        const remoteChild = filter?.subagentRemoteChild ?? filter?.subagentRemoteResult;
         const delivery = filter?.mailboxDelivery;
         const deliveryRun = sql`SELECT run_id FROM orchestration_v2_projection_messages
           WHERE message_id = ${delivery?.messageId ?? null} AND +thread_id = ${threadId}`;
@@ -6552,6 +6562,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 filter?.subagentRunIds !== undefined &&
                 filter.subagentIds === undefined &&
                 filter.subagentChildThreadIds === undefined &&
+                filter.subagentRemoteChild === undefined &&
                 filter.subagentRemoteResult === undefined &&
                 filter.omitSettledSubagents === undefined
                   ? sql`INDEXED BY orchestration_v2_projection_subagents_settled_idx`
@@ -6562,13 +6573,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
               ${
-                filter?.subagentRemoteResult === undefined
+                remoteChild === undefined
                   ? sql``
                   : sql`
                 AND json_valid(payload_json)
+                AND json_extract(payload_json, '$.remoteChild.environmentId') = ${remoteChild.environmentId}
+                AND json_extract(payload_json, '$.remoteChild.threadId') = ${remoteChild.threadId}`
+              }
+              ${
+                filter?.subagentRemoteResult === undefined
+                  ? sql``
+                  : sql`
                 AND json_extract(payload_json, '$.remoteResultRunId') = ${filter.subagentRemoteResult.runId}
-                AND json_extract(payload_json, '$.remoteChild.environmentId') = ${filter.subagentRemoteResult.environmentId}
-                AND json_extract(payload_json, '$.remoteChild.threadId') = ${filter.subagentRemoteResult.threadId}
                 ${
                   filter.subagentRemoteResult.shared
                     ? sql`AND json_extract(payload_json, '$.completionDelivery.sharedRemoteResult') = 1`
@@ -14012,13 +14028,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    // A crash can separate a child's commit from the reactor's parent command.
+    const pendingLocalChildLifecycles = sql<{ readonly child_thread_id: ThreadId }>`
+      SELECT DISTINCT task.child_thread_id
+      FROM orchestration_v2_projection_subagents AS task
+      JOIN orchestration_v2_projection_threads AS child ON child.thread_id = task.child_thread_id
+      WHERE task.origin = 'app_owned' AND task.child_thread_id IS NOT NULL
+        AND json_extract(child.payload_json, '$.lifecycleChange.revision') >
+          COALESCE(json_extract(task.payload_json, '$.childLifecycle.revision'), 0)
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => row.child_thread_id)),
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
     const getFinishedRemoteDelegatedTasks: ProjectionStoreV2Shape["getFinishedRemoteDelegatedTasks"] =
       (since) =>
         sql<{
           readonly thread_id: string;
           readonly subagent_id: string;
+          readonly variants: number;
         }>`
-          SELECT task.thread_id, task.subagent_id
+          -- SQLite takes bare columns from the row with the sole max(), the latest completion.
+          SELECT task.thread_id, task.subagent_id, max(task.completed_at),
+            count(DISTINCT json_array(
+              coalesce(json_extract(task.payload_json, '$.childLifecycle.state'), 'active'),
+              json_extract(task.payload_json, '$.childLifecycle.revision')
+            )) AS variants
           FROM orchestration_v2_projection_subagents AS task
           JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
           WHERE task.origin = 'app_owned'
@@ -14027,14 +14062,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND json_type(task.payload_json, '$.result') = 'text'
             AND julianday(task.completed_at) >= julianday(${DateTime.formatIso(since)})
             AND COALESCE(json_extract(task.payload_json, '$.childLifecycle.state'), 'active')
-              NOT IN ('archived', 'deleted')
+              <> 'deleted'
             AND parent.archived_at IS NULL
             AND parent.deleted_at IS NULL
+          GROUP BY task.thread_id, json_extract(task.payload_json, '$.remoteChild.environmentId'),
+            json_extract(task.payload_json, '$.remoteChild.threadId')
         `.pipe(
           Effect.map((rows) =>
             rows.map((row) => ({
               parentThreadId: ThreadId.make(row.thread_id),
               taskId: NodeId.make(row.subagent_id),
+              reconcile: row.variants > 1,
             })),
           ),
           Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
@@ -15237,6 +15275,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
+      pendingLocalChildLifecycles: pendingLocalChildLifecycles.pipe(NodeSqliteClient.readOnly),
       getFinishedRemoteDelegatedTasks: readOnReader(getFinishedRemoteDelegatedTasks),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),

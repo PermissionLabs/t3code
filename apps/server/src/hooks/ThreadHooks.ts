@@ -101,10 +101,14 @@ const classify = (
     case "subagent.updated": {
       const task = event.payload;
       if (task.origin !== "app_owned") return undefined;
+      // Completion and the lifecycle update can commit in the same millisecond.
+      if (task.childLifecycle?.eventId === event.id)
+        return { kind: "task", event: "delegated_task.child-lifecycle", task };
       if (task.result !== null && sameInstant(task.completedAt, event.occurredAt))
         return { kind: "task", event: "delegated_task.completed", task };
       if (
         task.childLifecycle !== undefined &&
+        task.childLifecycle.eventId === undefined &&
         sameInstant(task.childLifecycle.changedAt, event.occurredAt)
       )
         return { kind: "task", event: "delegated_task.child-lifecycle", task };

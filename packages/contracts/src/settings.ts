@@ -1703,10 +1703,9 @@ export const ServerSettings = Schema.Struct({
   /** Beta: guest links for this machine's threads. Off refuses new links and pauses existing ones. */
   guestSharingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
-   * Treats settling as putting delegated work away. A parent agent hears when a task's thread
-   * is settled, made active again, archived or deleted, here or on a linked machine (polled
-   * after the task finishes). A settled parent is not woken: its task results wait until it is
-   * unsettled, and reach `threadHooks` meanwhile. Off by default.
+   * A parent agent hears once when the user settles, archives or deletes a delegated thread.
+   * Other transitions only reach hooks. A settled parent's results wait until it is unsettled.
+   * Off by default.
    */
   delegatedTaskLifecycle: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**

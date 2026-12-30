@@ -159,7 +159,7 @@ export class RemoteDelegation extends Context.Service<
      * Follows every open remote task until it ends, including after a
      * restart, and a finished one again when a Stop here owes it a stop there.
      * With `delegatedTaskLifecycle` on, a finished task's thread there is
-     * then followed until it is archived or deleted, to tell the parent.
+     * then followed through archival until deletion or the follow deadline.
      */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
@@ -1157,86 +1157,115 @@ const make = Effect.gen(function* () {
       Effect.map(({ task }) => task?.remoteChild?.stoppedThere === true),
     );
 
-  /**
-   * One look at a finished task's thread there; true once there is nothing
-   * left to follow. A changed state is recorded on the task, which tells the
-   * parent; a refused record (the state was already recorded) is fine.
-   */
+  interface LifecycleWatch {
+    taskId: NodeId;
+    completedAt: number;
+    reconcile: boolean;
+  }
+  const followingLifecycle = new Map<string, LifecycleWatch>();
+
   const lifecycleOnce = Effect.fn("RemoteDelegation.lifecycleOnce")(function* (
     parentThreadId: ThreadId,
-    taskId: NodeId,
+    watch: LifecycleWatch,
   ) {
     if (!(yield* settings.getSettings).delegatedTaskLifecycle) return true;
+    const { taskId } = watch;
     const { thread, task } = yield* readTask(parentThreadId, taskId);
     if (task?.remoteChild === undefined || task.result === null) return true;
     if (thread.archivedAt !== null || thread.deletedAt !== null) return true;
-    const recorded = task.childLifecycle?.state ?? "active";
-    if (recorded === "archived" || recorded === "deleted") return true;
-    const now = yield* DateTime.now;
+    if (task.childLifecycle?.state === "deleted") return true;
     if (
-      task.completedAt !== null &&
-      DateTime.toEpochMillis(now) - DateTime.toEpochMillis(task.completedAt) >
-        Duration.toMillis(Duration.days(LIFECYCLE_FOLLOW_DAYS))
-    ) {
+      DateTime.toEpochMillis(yield* DateTime.now) - watch.completedAt >
+      Duration.toMillis(Duration.days(LIFECYCLE_FOLLOW_DAYS))
+    )
       return true;
-    }
     const remote = task.remoteChild;
     const scope = followScope(
       { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId },
       remote,
     );
-    const state = yield* forwarding
+    const { state, change } = yield* forwarding
       .readThread(scope, remote.environmentId, { threadId: remote.threadId, limit: 1, runLimit: 1 })
       .pipe(
-        Effect.map(({ thread: there }) =>
-          there.archived
-            ? ("archived" as const)
-            : there.settled
-              ? ("settled" as const)
-              : ("active" as const),
+        Effect.map(
+          ({ thread: there }) =>
+            ({
+              state: there.archived ? "archived" : there.settled ? "settled" : "active",
+              change: there.lifecycleChange,
+            }) as const,
         ),
         Effect.catchIf(
           (error) => error.code === "thread_not_found",
-          () => Effect.succeed("deleted" as const),
+          (error) => Effect.succeed({ state: "deleted", change: error.deletedLifecycle } as const),
         ),
       );
-    if (state !== recorded) {
+    if (
+      watch.reconcile ||
+      state !== (task.childLifecycle?.state ?? "active") ||
+      (change?.revision ?? 0) > (task.childLifecycle?.revision ?? 0)
+    ) {
       const attempt = yield* random.uuidV4();
-      yield* threads
-        .dispatch({
-          type: "delegated_task.child-lifecycle",
-          commandId: CommandId.make(`command:remote-task-lifecycle:${taskId}:${state}:${attempt}`),
-          parentThreadId,
-          taskId,
-          state,
-        })
-        .pipe(Effect.ignoreCause({ log: true }));
+      yield* threads.dispatch({
+        type: "delegated_task.child-lifecycle",
+        commandId: CommandId.make(`command:remote-task-lifecycle:${attempt}`),
+        parentThreadId,
+        childThreadId: remote.threadId,
+        environmentId: remote.environmentId,
+        change,
+        state,
+      });
     }
-    return state === "archived" || state === "deleted";
+    if (watch.taskId === taskId) watch.reconcile = false;
+    return state === "deleted";
   });
 
-  const followingLifecycle = new Set<NodeId>();
-
-  /**
-   * Polls a finished task's thread there until it is archived or deleted, at
-   * most once per task. A link refused for good ends it; an unreachable
-   * machine is retried with back-off.
-   */
-  const followLifecycle = (parentThreadId: ThreadId, taskId: NodeId) =>
-    Effect.suspend(() => {
-      if (followingLifecycle.has(taskId)) return Effect.void;
-      followingLifecycle.add(taskId);
-      return lifecycleOnce(parentThreadId, taskId).pipe(
+  // A follow-up extends the same watch. Only the run and question followers are per task.
+  const followLifecycle = Effect.fn("RemoteDelegation.followLifecycle")(
+    function* (parentThreadId: ThreadId, taskId: NodeId, reconcile = false) {
+      if (!(yield* settings.getSettings).delegatedTaskLifecycle) return;
+      const { task } = yield* readTask(parentThreadId, taskId);
+      if (!task?.remoteChild || task.result === null || task.completedAt === null) return;
+      const { environmentId, threadId } = task.remoteChild;
+      const key = canonicalJsonDigest([parentThreadId, environmentId, threadId]);
+      const completedAt = DateTime.toEpochMillis(task.completedAt);
+      const running = followingLifecycle.get(key);
+      if (running) {
+        running.reconcile ||= reconcile || running.taskId !== taskId;
+        if (completedAt >= running.completedAt) {
+          running.taskId = taskId;
+          running.completedAt = completedAt;
+        }
+        return;
+      }
+      const watch = { taskId, completedAt, reconcile };
+      followingLifecycle.set(key, watch);
+      let checked = taskId;
+      yield* Effect.suspend(() => {
+        checked = watch.taskId;
+        return lifecycleOnce(parentThreadId, watch);
+      }).pipe(
         Effect.repeat({ while: (done) => !done, schedule: lifecyclePoll }),
         Effect.catchIf(
           (error) => isMcpFailure(error) && isFinal(error),
           () => Effect.void,
         ),
         Effect.retry(followRetry),
-        Effect.ignoreCause({ log: true }),
-        Effect.ensuring(Effect.sync(() => followingLifecycle.delete(taskId))),
+        Effect.repeat({
+          while: () => {
+            if (checked !== watch.taskId) return true;
+            followingLifecycle.delete(key);
+            return false;
+          },
+        }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (followingLifecycle.get(key) === watch) followingLifecycle.delete(key);
+          }),
+        ),
       );
-    });
+    },
+    Effect.ignoreCause({ log: true }),
+  );
 
   const following = new Map<
     NodeId,
@@ -1390,12 +1419,14 @@ const make = Effect.gen(function* () {
               DateTime.subtract(yield* DateTime.now, { days: LIFECYCLE_FOLLOW_DAYS }),
             )
           : [];
+        const openIds = new Set(open.map((task) => task.taskId));
         yield* Effect.forEach(
           [
             // A finished task's thread there can still be settled or deleted.
             Effect.forEach(
-              finished.filter((task) => !open.some((entry) => entry.taskId === task.taskId)),
-              ({ parentThreadId, taskId }) => followLifecycle(parentThreadId, taskId),
+              finished.filter((task) => !openIds.has(task.taskId)),
+              ({ parentThreadId, taskId, reconcile }) =>
+                followLifecycle(parentThreadId, taskId, reconcile),
               { concurrency: "unbounded", discard: true },
             ),
             Effect.forEach(

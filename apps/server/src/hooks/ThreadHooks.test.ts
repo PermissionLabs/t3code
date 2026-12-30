@@ -326,6 +326,45 @@ it.layer(layerFor({}))("thread hook events", (it) => {
         parentSettled: true,
       });
       assert.notInclude(JSON.stringify(payloads), "never see");
+      const followUp = NodeId.make("node:follow-up");
+      const another = NodeId.make("node:other-environment");
+      yield* sink.write({
+        commandId: CommandId.make("command:seed:more-tasks"),
+        events: [followUp, another].map((id) => ({
+          id: EventId.make(`event:seed:${id}`),
+          type: "subagent.updated" as const,
+          threadId: router.id,
+          nodeId: id,
+          driver,
+          occurredAt: now,
+          payload: {
+            ...remote,
+            id,
+            remoteChild: {
+              threadId: ThreadId.make("thread:overnight"),
+              label: "Peer",
+              environmentId: id === followUp ? box : EnvironmentId.make("environment:other"),
+            },
+          },
+        })),
+      });
+      const lifecycle = yield* orchestrator.dispatch({
+        type: "delegated_task.child-lifecycle",
+        commandId: CommandId.make("command:overnight-lifecycle"),
+        parentThreadId: router.id,
+        childThreadId: ThreadId.make("thread:overnight"),
+        environmentId: box,
+        state: "settled",
+      });
+      const changes = yield* Effect.forEach(stored(lifecycle), hooks.payloadFor);
+      assert.sameMembers(
+        changes.map((change) => change?.task?.taskId),
+        [remote.id, followUp],
+      );
+      for (const change of changes) {
+        assert.equal(change?.event, "delegated_task.child-lifecycle");
+        assert.equal(change?.task?.childState, "settled");
+      }
     }),
   );
 });

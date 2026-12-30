@@ -694,6 +694,11 @@ export const sameThreadGroup = (
   b: ThreadGroup | null | undefined,
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
+export const ThreadLifecycleChange = Schema.Struct({
+  revision: PositiveInt,
+  source: Schema.Literals(["manual", "automatic", "agent", "reactivation"]),
+});
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -715,6 +720,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   linkFenceRelease: Schema.optional(Schema.NullOr(OrchestrationV2LinkFenceRelease)),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  lifecycleChange: Schema.optional(ThreadLifecycleChange),
   /** The thread whose agent launched this one as a thread of its own. Shells keep only one in another environment. */
   launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
@@ -979,6 +985,8 @@ export type OrchestrationV2DelegatedTaskChildState =
 
 export const OrchestrationV2DelegatedTaskChildLifecycle = Schema.Struct({
   state: OrchestrationV2DelegatedTaskChildState,
+  revision: Schema.optional(PositiveInt),
+  eventId: Schema.optional(EventId),
   changedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2DelegatedTaskChildLifecycle =
@@ -3841,6 +3849,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.archive"),
+    byAgent: Schema.optional(Schema.Literal(true)),
     commandId: CommandId,
     threadId: ThreadId,
   }),
@@ -3869,6 +3878,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.settle"),
+    byAgent: Schema.optional(Schema.Literal(true)),
     commandId: CommandId,
     threadId: ThreadId,
     expectedLatestRunId: Schema.optional(RunId),
@@ -4539,15 +4549,15 @@ const OrchestrationV2InternalCommand = Schema.Union([
     stopCount: Schema.optional(NonNegativeInt),
   }),
   /**
-   * Records what a delegated task's own thread became (settled, active again, archived or
-   * deleted) and tells the parent agent, unless the parent is settled, archived or deleted.
-   * A state the task already has records nothing.
+   * Records a child transition on all its tasks under the parent's dispatch lock.
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.child-lifecycle"),
+    change: Schema.optional(ThreadLifecycleChange),
     commandId: CommandId,
     parentThreadId: ThreadId,
-    taskId: NodeId,
+    childThreadId: ThreadId,
+    environmentId: Schema.optional(EnvironmentId),
     state: OrchestrationV2DelegatedTaskChildState,
   }),
   /**

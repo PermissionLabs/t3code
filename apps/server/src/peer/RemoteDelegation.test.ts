@@ -2753,70 +2753,187 @@ it.effect("a task cancelled while the box is unreachable is stopped there after 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("a finished task tells its parent when its thread there is settled, then deleted", () =>
-  Effect.scoped(
+it.effect(
+  "follows one child across follow-ups and restart, waking only for manual transitions",
+  () =>
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      // Each look at the thread there waits for the test to allow the next one.
-      const polls = yield* steppedRetries;
-      const a = yield* makeLaptop(database, offers).pipe(
-        Effect.provideService(RemoteDelegation.LifecyclePollSchedule, polls.schedule),
-      );
-      yield* a.settings.updateSettings({ delegatedTaskLifecycle: true });
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-      const delegated = yield* delegateToBox(a);
-      yield* Ref.set(thread.reply, "Suite green.");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
-      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "completed" });
-      // The first look finds it active, which is what the task already assumes.
-      yield* Queue.take(polls.failed);
-      const lifecycleOf = (state: string) =>
-        a.orchestrator
-          .streamStoredEventsFrom({
-            threadId: parentThreadId,
-            afterSequence: 0,
-            eventType: "subagent.updated",
-          })
-          .pipe(
-            Stream.filter(
-              (stored) =>
-                stored.event.type === "subagent.updated" &&
-                stored.event.payload.id === delegated.taskId &&
-                stored.event.payload.childLifecycle?.state === state,
-            ),
-            Stream.runHead,
+      const { reads, fetch } = captureThreadReads(yield* FetchHttpClient.Fetch);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+          const polls = yield* steppedRetries;
+          const boot = makeLaptop(database, offers, linking).pipe(
+            Effect.provideService(RemoteDelegation.LifecyclePollSchedule, polls.schedule),
+            Effect.tap((a) => a.settings.updateSettings({ delegatedTaskLifecycle: true })),
           );
-
-      yield* Ref.set(thread.lifecycle, "settled");
-      yield* Queue.offer(polls.retry, undefined);
-      yield* lifecycleOf("settled");
-      yield* Queue.take(polls.failed);
-      const notices = (yield* a.orchestrator.getThreadProjection(parentThreadId)).messages.filter(
-        (message) => message.notification?.source.kind === "delegated_task",
-      );
-      expect(notices.map((message) => message.text)).toEqual([
-        expect.stringContaining(
-          `its thread ${delegated.remoteChild.threadId} in ${delegated.remoteChild.label} was settled`,
-        ),
-      ]);
-      // A restart picks the finished task up again until its thread there is gone.
-      const finished = a.projections.getFinishedRemoteDelegatedTasks(DateTime.makeUnsafe(0));
-      expect(yield* finished).toEqual([{ parentThreadId, taskId: delegated.taskId }]);
-
-      // Deleted there: recorded, and nothing is left to follow.
-      yield* Ref.set(thread.launched, null);
-      yield* Queue.offer(polls.retry, undefined);
-      yield* lifecycleOf("deleted");
-      expect(yield* finished).toEqual([]);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+          const check = (a: Effect.Success<typeof boot>, state: string, count: number) =>
+            Effect.gen(function* () {
+              const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+              expect(parent.subagents.map((t) => t.childLifecycle?.state)).toEqual([
+                state,
+                state,
+                state,
+              ]);
+              expect(
+                parent.messages.filter(
+                  (m) =>
+                    m.notification?.source.kind === "delegated_task" &&
+                    m.notification.outcome === "updated",
+                ),
+              ).toHaveLength(count);
+            });
+          const step = Queue.offer(polls.retry, undefined).pipe(
+            Effect.andThen(Queue.take(polls.failed)),
+          );
+          const threadId = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const a = yield* boot;
+              yield* linkTo(a.links, b, "full-access");
+              yield* seedParent(a);
+              const delegated = yield* delegateToBox(a);
+              const threadId = delegated.remoteChild.threadId;
+              yield* Ref.set(thread.reply, "Suite green.");
+              yield* Ref.set(thread.status, "completed");
+              yield* Deferred.succeed(thread.finished, undefined);
+              yield* taskResult(a, delegated.taskId);
+              yield* Queue.take(polls.failed);
+              for (const mode of ["new", "queue"]) {
+                const sent = yield* a.call("t3_thread_send", {
+                  environmentId: box.environmentId,
+                  threadId,
+                  message: mode,
+                  ...(mode === "queue" ? { mode } : {}),
+                });
+                expect(sent.isError).toBe(false);
+              }
+              yield* Ref.set(thread.laterReply, "Also green.");
+              yield* Deferred.succeed(thread.queuedStarted, "promoted");
+              yield* Deferred.succeed(thread.laterFinished, undefined);
+              for (const task of (yield* a.orchestrator.getThreadProjection(parentThreadId))
+                .subagents)
+                yield* taskResult(a, task.id);
+              // A peer without provenance still updates every router entry.
+              yield* Ref.set(thread.lifecycle, "settled");
+              yield* step;
+              yield* check(a, "settled", 0);
+              yield* Ref.set(thread.lifecycle, "active");
+              yield* step;
+              yield* check(a, "active", 0);
+              yield* a.orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make("command:real-child"),
+                threadId,
+                projectId: boxProject,
+                title: "Child",
+                createdBy: "agent",
+                creationSource: "mcp",
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+              });
+              yield* Ref.set(thread.real, a.threads);
+              yield* a.orchestrator.dispatch({
+                type: "thread.auto-settle",
+                commandId: CommandId.make("command:auto"),
+                threadId,
+                snapshotAt: yield* DateTime.now,
+              });
+              yield* step;
+              yield* check(a, "settled", 0);
+              // Both transitions occur between two reads, at the same TestClock instant.
+              yield* a.orchestrator.dispatch({
+                type: "thread.unsettle",
+                commandId: CommandId.make("command:undo-auto"),
+                threadId,
+                reason: "user",
+              });
+              yield* a.orchestrator.dispatch({
+                type: "thread.settle",
+                commandId: CommandId.make("command:manual"),
+                threadId,
+              });
+              yield* step;
+              yield* check(a, "settled", 1);
+              // An old server could leave a follow-up behind the other tasks at shutdown.
+              const [behind] = (yield* a.orchestrator.getThreadProjection(parentThreadId))
+                .subagents;
+              yield* a.sink.write({
+                events: [
+                  {
+                    id: EventId.make("event:partial-lifecycle"),
+                    type: "subagent.updated",
+                    threadId: parentThreadId,
+                    nodeId: behind!.id,
+                    driver: behind!.driver,
+                    occurredAt: yield* DateTime.now,
+                    payload: { ...behind!, childLifecycle: undefined },
+                  },
+                ],
+              });
+              expect(
+                yield* a.projections.getFinishedRemoteDelegatedTasks(DateTime.makeUnsafe(0)),
+              ).toMatchObject([{ reconcile: true }]);
+              return threadId;
+            }),
+          );
+          const after = yield* boot;
+          yield* Ref.set(thread.real, after.threads);
+          reads.length = 0;
+          yield* after.remote.start();
+          yield* Queue.take(polls.failed);
+          yield* check(after, "settled", 1);
+          yield* step;
+          expect(reads).toHaveLength(2);
+          yield* after.orchestrator.dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make("command:undo"),
+            threadId,
+            reason: "user",
+          });
+          yield* step;
+          yield* check(after, "active", 1);
+          yield* after.orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("command:archive"),
+            threadId,
+          });
+          yield* step;
+          yield* check(after, "archived", 2);
+          yield* after.orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("command:delete"),
+            threadId,
+          });
+          yield* Queue.offer(polls.retry, undefined);
+          yield* after.orchestrator
+            .streamStoredEventsFrom({
+              threadId: parentThreadId,
+              afterSequence: 0,
+              eventType: "subagent.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" &&
+                  event.payload.childLifecycle?.state === "deleted",
+              ),
+              Stream.runHead,
+            );
+          yield* check(after, "deleted", 3);
+          expect(
+            yield* after.projections.getFinishedRemoteDelegatedTasks(DateTime.makeUnsafe(0)),
+          ).toEqual([]);
+        }),
+      ).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("delegations stay in the peer project root unless worktree isolation is asked for", () =>
