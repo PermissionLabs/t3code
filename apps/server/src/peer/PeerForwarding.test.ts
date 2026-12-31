@@ -76,6 +76,9 @@ interface Seen {
   readonly launches: ReadonlyArray<ThreadLaunch.ThreadLaunchInput>;
   readonly projects: ReadonlyArray<ProjectService.ProjectCreateInput>;
   readonly clones: ReadonlyArray<SourceControlCloneRepositoryInput>;
+  readonly closes: ReadonlyArray<
+    Parameters<ThreadManagement.ThreadManagementServiceShape["closeThread"]>[0]
+  >;
   /** Commands dispatched and delegated-task stops, as `<type> <threadId>`. */
   readonly stops: ReadonlyArray<string>;
 }
@@ -86,6 +89,7 @@ const nothingSeen: Seen = {
   launches: [],
   projects: [],
   clones: [],
+  closes: [],
   stops: [],
 };
 
@@ -224,6 +228,10 @@ const wrapBoxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
               turnItem: null,
               delivery: "started" as const,
             }),
+          ),
+        closeThread: (input) =>
+          Ref.update(seen, (current) => ({ ...current, closes: [...current.closes, input] })).pipe(
+            Effect.andThen(real.closeThread(input)),
           ),
         dispatch: (command) =>
           Ref.update(seen, (current) => ({
@@ -971,39 +979,34 @@ it.effect("runs any tool that takes a linked environment there", () =>
     Effect.gen(function* () {
       const { a, seen } = yield* setupLinked("auto");
 
-      const there = yield* a.call("thread:laptop-full", "t3_thread_configure", {
-        environmentId: box.environmentId,
-        threadId: boxThread,
-      });
+      const target = { environmentId: box.environmentId, threadId: boxThread };
+      const there = yield* a.call("thread:laptop-full", "t3_thread_configure", target);
       expect(there.structuredContent).toMatchObject({ threadId: boxThread, runtimeMode: "auto" });
+      const before = yield* a.callAsClient("t3_thread_read", target);
+      expect(before.structuredContent).toMatchObject({
+        thread: { threadId: boxThread, archived: false },
+      });
       const archived = yield* a.call("thread:laptop-full", "t3_thread_organize", {
-        environmentId: box.environmentId,
-        threadId: boxThread,
+        ...target,
         action: "archive",
       });
       expect(archived.isError).toBe(false);
-      expect((yield* Ref.get(seen)).stops).toEqual([`thread.archive ${boxThread}`]);
+      expect(yield* Ref.get(seen)).toMatchObject({
+        closes: [{ threadId: boxThread, action: "archive", byOwnAgent: false }],
+        stops: [],
+      });
       // A cursorless read from here gets the newest page there, as it does locally.
-      const read = yield* a.call("thread:laptop-full", "t3_thread_read", {
-        environmentId: box.environmentId,
-        threadId: boxThread,
-      });
+      const read = yield* a.call("thread:laptop-full", "t3_thread_read", target);
       expect(read.isError).toBe(false);
-      const clientRead = yield* a.callAsClient("t3_thread_read", {
-        environmentId: box.environmentId,
-        threadId: boxThread,
-      });
+      const clientRead = yield* a.callAsClient("t3_thread_read", target);
       expect(clientRead.isError).toBe(false);
-      expect((yield* Ref.get(seen)).reads).toEqual([
-        { beforePosition: Number.MAX_SAFE_INTEGER, limit: 10, view: "messages" },
-        { beforePosition: Number.MAX_SAFE_INTEGER, limit: 10, view: "messages" },
-      ]);
+      expect(clientRead.structuredContent).toMatchObject({
+        thread: { threadId: boxThread, archived: true },
+      });
+      const newest = { beforePosition: Number.MAX_SAFE_INTEGER, limit: 10, view: "messages" };
+      expect((yield* Ref.get(seen)).reads).toEqual([newest, newest, newest]);
       // The link carries the full result, which an older version needs; the agent here gets it short.
-      const item = {
-        environmentId: box.environmentId,
-        threadId: boxThread,
-        itemId: "turn-item:box",
-      };
+      const item = { ...target, itemId: "turn-item:box" };
       const itemRead = yield* a.call("thread:laptop-full", "t3_thread_read", item);
       expect(itemRead.structuredContent).toMatchObject({
         thread: { threadId: boxThread, title: expect.any(String), link: expect.any(String) },
